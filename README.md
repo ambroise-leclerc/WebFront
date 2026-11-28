@@ -349,7 +349,11 @@ The type packages come next: `wf install typescript@5.9.3 @types/react@19.3.0 @t
 
 Play or pause, advance one generation, paint cells, switch patterns, change speed or select a plan view. Generation and population counters reflect the C++ simulation. Only one generation request is outstanding at a time; failures stop playback and appear in the interface.
 
-**Watch the C++ side while it plays.** Right-click the WebFront tab and choose **C++ state ▸ Watches**: the panel opens in a floating window, or detached in a native window beside the game. The grid C++ last computed is shown as a block of square cells that changes at each generation, next to the generation counter, which you can edit in place. [LifeWatches.hpp](examples/life/LifeWatches.hpp) declares them; WebFront calls the visitor under the application's lock:
+**Watch the C++ side while it plays.** Right-click the WebFront tab and choose **C++ state ▸ Watches**: the panel opens in a floating window, or detached in a native window beside the game. The grid C++ last computed is shown as a block of characters, one per cell, that changes at each generation, next to the generation counter, which you can edit in place.
+
+<img src="docs/images/life-watches.gif" width="100%" alt="The Game of Life playing in its native window while the Watches panel beside it shows the C++ grid as a block of characters that follows each generation, the changed rows highlighted, and the generation counter">
+
+[LifeWatches.hpp](examples/life/LifeWatches.hpp) declares them; WebFront calls the visitor under the application's lock:
 
 ```cpp
 auto gridWatch = app.watch("grid", [&observed](inspect::Visit<const std::vector<std::string>> visit) {

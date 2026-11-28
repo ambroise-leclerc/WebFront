@@ -309,7 +309,11 @@ wf check
 
 Lancez ou suspendez la simulation, avancez d'une génération, dessinez des cellules, changez de motif, de vitesse ou de vue. Les compteurs reflètent le calcul C++. Une seule demande de génération est en cours à la fois ; un échec arrête la lecture et s'affiche dans l'interface.
 
-**Regardez le côté C++ pendant la partie.** Un clic droit sur l'onglet WebFront, puis **C++ state ▸ Watches** : le panneau s'ouvre dans une fenêtre flottante, ou détaché dans une fenêtre native à côté du jeu. La dernière grille calculée par C++ s'y affiche en bloc de cellules carrées qui change à chaque génération, à côté du compteur de générations, modifiable sur place. [LifeWatches.hpp](examples/life/LifeWatches.hpp) les déclare ; WebFront appelle le visiteur sous le verrou de l'application :
+**Regardez le côté C++ pendant la partie.** Un clic droit sur l'onglet WebFront, puis **C++ state ▸ Watches** : le panneau s'ouvre dans une fenêtre flottante, ou détaché dans une fenêtre native à côté du jeu. La dernière grille calculée par C++ s'y affiche en bloc de caractères, un par cellule, qui change à chaque génération, à côté du compteur de générations, modifiable sur place.
+
+<img src="docs/images/life-watches.gif" width="100%" alt="Le jeu de la vie dans sa fenêtre native, pendant que le panneau Watches à côté montre la grille C++ en bloc de caractères qui suit chaque génération, les lignes modifiées surlignées, et le compteur de générations">
+
+[LifeWatches.hpp](examples/life/LifeWatches.hpp) les déclare ; WebFront appelle le visiteur sous le verrou de l'application :
 
 ```cpp
 auto gridWatch = app.watch("grid", [&observed](inspect::Visit<const std::vector<std::string>> visit) {
