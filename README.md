@@ -22,6 +22,7 @@ When the UI is ready, embed its assets in the executable. This produces a compac
 The animation shows the C++ application and the Game of Life example, with terminal output and timing condensed and the preview expanded for readability. [Follow the walkthrough below ↓](#game-of-life-from-console-to-native-application)
 
 - **Develop with a coding agent.** Let it create the UI, install packages, preview, test and embed through MCP. With the permissions you grant, it can inspect the running application, interact with its interface and call selected C++ functions. [Agent workflow →](#developing-with-an-agent) · [Automation →](#let-an-agent-drive-your-application)
+- **See your C++ state live.** In the developer environment, inspectors show the registered C++ functions and their calls, the connected browsers, the locked packages, the bridge, and the objects you declare with `app.watch`, refreshed while the interface runs. [Try it with Life →](#5-try-the-result) · [Watches →](docs/WATCHES.md)
 - **Build with locked dependencies.** The pinned developer environment is verified with SHA-512 and cached on first use. The project manifest and lockfile record the dependencies for your team and your agents. [Developer environment →](docs/DEVELOPER_ENVIRONMENT.md)
 - **Give existing C++ software a UI.** Keep your event loop, worker threads, device control and SIMD or CUDA workloads. Open a native window or use the system browser, and run multiple applications or windows side by side. [Host integration →](docs/HOST_INTEGRATION.md)
 - **Move numerical data directly.** Typed arrays and packed bitsets cross a binary WebSocket bridge without JSON or base64 conversion. Coroutines, futures and senders connect asynchronous UI calls to native work. [Execution model →](docs/ASYNC_EXECUTION.md)
@@ -348,6 +349,21 @@ The type packages come next: `wf install typescript@5.9.3 @types/react@19.3.0 @t
 
 Play or pause, advance one generation, paint cells, switch patterns, change speed or select a plan view. Generation and population counters reflect the C++ simulation. Only one generation request is outstanding at a time; failures stop playback and appear in the interface.
 
+**Watch the C++ side while it plays.** Right-click the WebFront tab and choose **C++ state ▸ Watches**: the panel opens in a floating window, or detached in a native window beside the game. Expand the `grid` watch: its value, the `std::vector<std::string>` that C++ last computed, is refreshed while the game plays and the rows that changed are highlighted. The `generations` watch is writable: edit its value in place.
+
+<img src="docs/images/life-watches.gif" width="100%" alt="The Game of Life playing in its native window while the Watches panel beside it shows the values of the grid and generations watches, refreshed at each generation with the changed rows highlighted">
+
+[LifeWatches.hpp](examples/life/LifeWatches.hpp) declares both watches; WebFront calls the visitor, which takes the application's lock before passing the object to `visit`:
+
+```cpp
+auto gridWatch = app.watch("grid", [&observed](inspect::Visit<const std::vector<std::string>> visit) {
+    std::scoped_lock lock{observed.mutex};
+    visit(observed.grid);
+});
+```
+
+The same menu opens **Functions** (each `cppFunction` with its TypeScript signature, calls, failures and durations), **Browsers and tasks**, **Packages** and **Bridge** (pending calls, rejected Promises). Inspectors exist only in the developer environment: in a distribution build, `watch` registers nothing. See [the inspectors](docs/DEVELOPER_ENVIRONMENT.md#the-page-interface-and-floating-terminal) and [Watches](docs/WATCHES.md).
+
 ### 6. Embed the interface for distribution
 
 Declare the entry and the provider in `webfront.project.json` (`"entries": {"main": "ui/main.tsx"}` and `"providers": {"LifeUI": {"entry": "main", "output": "generated/LifeUI.hpp"}}`), or pass them explicitly. In the application's terminal:
@@ -409,13 +425,14 @@ app.shutdown();
 - **Visible to you.** The application prints its MCP URL, the window's terminal prints the grants, `wf help` says so, and the window title can carry a marker.
 - **Found without being told.** Each running instance writes its URL and the path of its private `mcp.json` (URL and token) to a per-user record, never the token itself; `claude --mcp-config PATH/mcp.json` or any MCP client connects to it. `wf create` adds an `AGENTS.md` that tells the agent how to connect.
 - **Bounded.** Each operation is a separate grant; a callback is reachable only by an exact name you listed; a stuck renderer is stopped by native deadlines; project code still runs with your rights (this is not a sandbox).
+- **Readable state.** With the `state` grant, the agent reads what the inspectors show (registered functions, browsers and tasks, watches) without ever writing.
 - **Optional.** It lives in one header; applications that do not call `enableAutomation` register nothing and open no listener, and a distribution build (`WEBFRONT_DISTRIBUTION`) refuses to compile it.
 
 The [automation guide](docs/AUTOMATION.md#automating-your-own-application) covers grants, callbacks, discovery, deadlines and the MCP profile.
 
 ## Capabilities for production projects
 
-Beyond the basic bridge, WebFront provides [owned application coroutines and cancellation](docs/ASYNC_EXECUTION.md), broadcasts to connected browsers, [C++ DOM islands](docs/DOM.md), [forms and TypeScript declarations](docs/FORMS.md), and the optional [React store and `Island` adapter](docs/REACT.md). Adopt these independently; React is not required by the core.
+Beyond the basic bridge, WebFront provides [owned application coroutines and cancellation](docs/ASYNC_EXECUTION.md), broadcasts to connected browsers, [application spaces](docs/SPACES.md) serving several independent users from one process, [C++ DOM islands](docs/DOM.md), [forms and TypeScript declarations](docs/FORMS.md), and the optional [React store and `Island` adapter](docs/REACT.md). Adopt these independently; React is not required by the core.
 
 For release history, migration notes and breaking changes, see the [changelog](docs/CHANGELOG.md). The [project status](docs/PROJECT_STATUS.md) records current validation and limitations; it is the reference when selecting a platform or frontend for production.
 
