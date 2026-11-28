@@ -1080,10 +1080,10 @@ const Scenario watchBoundedFormatting{"A value is written into a bounded receive
                                               requireEqual(std::get<1>(answer), static_cast<double>(inspect::maxSnapshotBytes));
                                               require(std::get<3>(answer));
                                           });
-                                          then("a formatter that writes more than 1 GiB to the output iterator is cut, and the cut is told", [&] {
+                                          then("a formatter that writes far beyond every bound to the output iterator is cut, and the cut is told", [&] {
                                               std::vector<Wide> wides{
-                                                  Wide{.size = (std::size_t{1} << 30) + 5, .failing = false},
-                                                  Wide{                         .size = 3, .failing = false}
+                                                  Wide{.size = 4 * inspect::maxSnapshotBytes + 5, .failing = false}, // the largest bound, four times over
+                                                  Wide{                                .size = 3, .failing = false}
                                               };
                                               const auto id   = bench.watch("wides", visiting(wides));
                                               const auto page = bench.open(id);
