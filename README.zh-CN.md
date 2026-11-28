@@ -346,11 +346,11 @@ wf test
 
 可以播放、暂停、单步演进、绘制细胞、切换图案、调整速度或切换到俯视图。代数和活细胞计数来自 C++ 模拟。同一时刻最多有一个演进请求。请求失败时，播放停止，界面显示错误。
 
-**边运行边观察 C++ 一侧。** 右键单击 WebFront 标签页，选择 **C++ state ▸ Watches**：面板在浮动窗口中打开，也可以分离到游戏旁的原生窗口。C++ 最近计算的网格显示为字符块（每个字符对应一个细胞），每一代都随之变化；旁边的代数计数器可以直接修改。
+**边运行边观察 C++ 一侧。** 右键单击 WebFront 标签页，选择 **C++ state ▸ Watches**：面板在浮动窗口中打开，也可以分离到游戏旁的原生窗口。展开 `grid` watch：它的值是 C++ 最近计算的 `std::vector<std::string>`，游戏运行时持续刷新，变化的行会高亮显示。`generations` watch 可写，可以直接编辑它的值。
 
-<img src="docs/images/life-watches.gif" width="100%" alt="生命游戏在原生窗口中运行，旁边的 Watches 面板以字符块显示 C++ 网格，随每一代更新并高亮变化的行，同时显示代数计数器">
+<img src="docs/images/life-watches.gif" width="100%" alt="生命游戏在原生窗口中运行，旁边的 Watches 面板显示 grid 和 generations 两个 watch 的值，每一代都会刷新，变化的行高亮显示">
 
-[LifeWatches.hpp](examples/life/LifeWatches.hpp) 声明了这些 watch，WebFront 在应用的锁内调用访问函数：
+[LifeWatches.hpp](examples/life/LifeWatches.hpp) 声明了这两个 watch。WebFront 调用访问函数，由访问函数先获取应用的锁，再把对象传给 `visit`：
 
 ```cpp
 auto gridWatch = app.watch("grid", [&observed](inspect::Visit<const std::vector<std::string>> visit) {

@@ -309,11 +309,11 @@ wf check
 
 Lancez ou suspendez la simulation, avancez d'une génération, dessinez des cellules, changez de motif, de vitesse ou de vue. Les compteurs reflètent le calcul C++. Une seule demande de génération est en cours à la fois ; un échec arrête la lecture et s'affiche dans l'interface.
 
-**Regardez le côté C++ pendant la partie.** Un clic droit sur l'onglet WebFront, puis **C++ state ▸ Watches** : le panneau s'ouvre dans une fenêtre flottante, ou détaché dans une fenêtre native à côté du jeu. La dernière grille calculée par C++ s'y affiche en bloc de caractères, un par cellule, qui change à chaque génération, à côté du compteur de générations, modifiable sur place.
+**Regardez le côté C++ pendant la partie.** Un clic droit sur l'onglet WebFront, puis **C++ state ▸ Watches** : le panneau s'ouvre dans une fenêtre flottante, ou détaché dans une fenêtre native à côté du jeu. Dépliez la watch `grid` : sa valeur, le `std::vector<std::string>` que C++ a calculé en dernier, est rafraîchie pendant la partie et les lignes modifiées sont surlignées. La watch `generations` est modifiable : éditez sa valeur sur place.
 
-<img src="docs/images/life-watches.gif" width="100%" alt="Le jeu de la vie dans sa fenêtre native, pendant que le panneau Watches à côté montre la grille C++ en bloc de caractères qui suit chaque génération, les lignes modifiées surlignées, et le compteur de générations">
+<img src="docs/images/life-watches.gif" width="100%" alt="Le jeu de la vie dans sa fenêtre native, pendant que le panneau Watches à côté montre les valeurs des watches grid et generations, rafraîchies à chaque génération, les lignes modifiées surlignées">
 
-[LifeWatches.hpp](examples/life/LifeWatches.hpp) les déclare ; WebFront appelle le visiteur sous le verrou de l'application :
+[LifeWatches.hpp](examples/life/LifeWatches.hpp) déclare les deux watches ; WebFront appelle le visiteur, qui prend le verrou de l'application avant de passer l'objet à `visit` :
 
 ```cpp
 auto gridWatch = app.watch("grid", [&observed](inspect::Visit<const std::vector<std::string>> visit) {
