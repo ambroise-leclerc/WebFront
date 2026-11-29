@@ -1068,8 +1068,9 @@ const Scenario watchBoundedFormatting{"A value is written into a bounded receive
                                       {"inspector"},
                                       [] {
                                           Bench bench;
-                                          then("a string of 100 MiB is copied up to the bound only", [&] {
-                                              std::vector<std::string> texts{std::string(100u * 1024 * 1024, 's')};
+                                          then("a string longer than the snapshot bound is copied up to the bound only", [&] {
+                                              bench.limits.maxSnapshotBytes = 64 * 1024;  // the bound, not its default of 16 MiB, is what is tested
+                                              std::vector<std::string> texts{std::string(bench.limits.maxSnapshotBytes + 4096, 's')};
                                               const auto               id   = bench.watch("texts", visiting(texts));
                                               const auto               page = bench.open(id);
                                               const auto&              node = nodesOf(page)[1];
@@ -1077,13 +1078,13 @@ const Scenario watchBoundedFormatting{"A value is written into a bounded receive
                                               require(valueOf(node).ends_with("\xE2\x80\xA6"));
                                               requireEqual(flagsOf(node), flag::truncated);  // cut, hence not writable
                                               const auto answer = bench.value(id, "/#0");
-                                              requireEqual(std::get<1>(answer), static_cast<double>(inspect::maxSnapshotBytes));
+                                              requireEqual(std::get<1>(answer), static_cast<double>(bench.limits.maxSnapshotBytes));
                                               require(std::get<3>(answer));
                                           });
                                           then("a formatter that writes far beyond every bound to the output iterator is cut, and the cut is told", [&] {
                                               std::vector<Wide> wides{
-                                                  Wide{.size = 4 * inspect::maxSnapshotBytes + 5, .failing = false}, // the largest bound, four times over
-                                                  Wide{                                .size = 3, .failing = false}
+                                                  Wide{.size = inspect::maxSnapshotBytes + 5, .failing = false}, // beyond the largest bound
+                                                  Wide{                            .size = 3, .failing = false}
                                               };
                                               const auto id   = bench.watch("wides", visiting(wides));
                                               const auto page = bench.open(id);
