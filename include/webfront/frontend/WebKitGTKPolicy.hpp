@@ -3,9 +3,9 @@
 // Created: 2026-10-19
 //
 // WebFront — frontend
-// Role: Navigation, new-window and response decisions of the WebKitGTK frontend, applying the bound content policy, and the repair of an inherited Snap environment.
+// Role: Navigation, new-window and response decisions of the WebKitGTK frontend (bound content policy); repair of an inherited Snap environment.
 // Thread: ui-loop | Alloc: heap-init
-// LLM: decision logic kept free of GTK calls so unit tests can reach it; scrubInheritedSnapEnvironment() mutates the process environment, so it runs on the main thread before the toolkit starts and before other threads read the environment
+// LLM: GTK-free decisions for unit tests; scrubInheritedSnapEnvironment() mutates the environment: main thread, before the toolkit and other threads
 
 #pragma once
 
@@ -136,18 +136,18 @@ struct SnapSensitiveVariable {
 // `<NAME>_VSCODE_SNAP_ORIG` are repaired. GIO_MODULE_DIR alone is enough
 // to break WebKit's network process: the Snap's GIO modules carry an RPATH to /snap/core20, which loads its libpthread.
 inline constexpr std::array snapSensitiveVariables = {
-    SnapSensitiveVariable{     "LD_LIBRARY_PATH", ":;"},
-    SnapSensitiveVariable{          "LD_PRELOAD", ": "},
-    SnapSensitiveVariable{      "GIO_MODULE_DIR",   ""},
-    SnapSensitiveVariable{            "GTK_PATH",  ":"},
-    SnapSensitiveVariable{      "GTK_EXE_PREFIX",   ""},
-    SnapSensitiveVariable{  "GTK_IM_MODULE_FILE",   ""},
-    SnapSensitiveVariable{"GSETTINGS_SCHEMA_DIR",   ""},
-    SnapSensitiveVariable{             "LOCPATH",  ":"},
+    SnapSensitiveVariable{       "LD_LIBRARY_PATH", ":;"},
+    SnapSensitiveVariable{            "LD_PRELOAD", ": "},
+    SnapSensitiveVariable{        "GIO_MODULE_DIR",   ""},
+    SnapSensitiveVariable{              "GTK_PATH",  ":"},
+    SnapSensitiveVariable{        "GTK_EXE_PREFIX",   ""},
+    SnapSensitiveVariable{    "GTK_IM_MODULE_FILE",   ""},
+    SnapSensitiveVariable{  "GSETTINGS_SCHEMA_DIR",   ""},
+    SnapSensitiveVariable{               "LOCPATH",  ":"},
     SnapSensitiveVariable{"GDK_PIXBUF_MODULE_FILE",   ""},
-    SnapSensitiveVariable{"GDK_PIXBUF_MODULEDIR",     ""},
-    SnapSensitiveVariable{       "XDG_DATA_DIRS",  ":"},
-    SnapSensitiveVariable{     "XDG_CONFIG_DIRS",  ":"}
+    SnapSensitiveVariable{  "GDK_PIXBUF_MODULEDIR",   ""},
+    SnapSensitiveVariable{         "XDG_DATA_DIRS",  ":"},
+    SnapSensitiveVariable{       "XDG_CONFIG_DIRS",  ":"}
 };
 
 inline const char* savedSnapOriginal(const SnapSensitiveVariable& variable) {
@@ -194,7 +194,7 @@ inline std::string withoutSnapPaths(std::string_view value, std::string_view sep
         if (!containsSnapPath(part)) {
             if (!first)
                 kept += separators.front();
-            kept += part;
+            kept     += part;
             first     = false;
             keptEmpty = keptEmpty || part.empty();
         }
@@ -212,16 +212,15 @@ inline std::string snapRepairMessage(const std::vector<std::string>& names) {
     std::string list;
     bool        loader = false;
     for (const auto& name : names) {
-        list += (list.empty() ? "" : ", ") + name;
+        list  += (list.empty() ? "" : ", ") + name;
         loader = loader || name == "LD_LIBRARY_PATH" || name == "LD_PRELOAD";
     }
     // The dynamic loader read these two at startup: changing them cannot unload or redirect what this process has.
-    return "WebFront: inherited Snap environment would break WebKit's processes; repaired " + list
-         + " for this process and the processes it starts"
-         + (loader ? " (LD_LIBRARY_PATH and LD_PRELOAD do not change the libraries this process already loaded or searches "
-                     "with dlopen; start it from a cleaned environment if it still fails)"
-                   : "")
-         + " (see docs/WEBKITGTK.md, \"Snap-hosted editor terminals\")\n";
+    return "WebFront: inherited Snap environment would break WebKit's processes; repaired " + list + " for this process and the processes it starts"
+           + (loader ? " (LD_LIBRARY_PATH and LD_PRELOAD do not change the libraries this process already loaded or searches "
+                       "with dlopen; start it from a cleaned environment if it still fails)"
+                     : "")
+           + " (see docs/WEBKITGTK.md, \"Snap-hosted editor terminals\")\n";
 }
 
 /// Names `scrubInheritedSnapEnvironment()` would change, without changing anything.
@@ -259,9 +258,9 @@ inline std::string snapRepairSkippedMessage(const std::vector<std::string>& name
     const auto why = threads ? "this process already runs " + std::to_string(*threads) + " threads"
                              : std::string("this process cannot tell how many threads it runs (/proc/self/task is unreadable)");
     return "WebFront: inherited Snap environment would break WebKit's processes (" + list + "), but " + why
-         + " and changing the environment is only safe with one, so nothing was repaired; construct the WebKitGTK "
-           "frontend before starting threads, or start the application with those variables cleaned (see "
-           "docs/WEBKITGTK.md, \"Snap-hosted editor terminals\")\n";
+           + " and changing the environment is only safe with one, so nothing was repaired; construct the WebKitGTK "
+             "frontend before starting threads, or start the application with those variables cleaned (see "
+             "docs/WEBKITGTK.md, \"Snap-hosted editor terminals\")\n";
 }
 
 /// The note for Snap paths no editor marked: left unchanged, but they can still break WebKit on their own.
@@ -270,8 +269,8 @@ inline std::string snapUnmarkedMessage(const std::vector<std::string>& names) {
     for (const auto& name : names)
         list += (list.empty() ? "" : ", ") + name;
     return "WebFront: " + list
-         + " hold Snap paths that no editor marked as inherited and were left unchanged; if WebKit still fails to start, "
-           "clean them (see docs/WEBKITGTK.md, \"Snap-hosted editor terminals\")\n";
+           + " hold Snap paths that no editor marked as inherited and were left unchanged; if WebKit still fails to start, "
+             "clean them (see docs/WEBKITGTK.md, \"Snap-hosted editor terminals\")\n";
 }
 
 /// Repairs the variables that name Snap paths, for the application and the processes WebKit launches. A Snap-packaged

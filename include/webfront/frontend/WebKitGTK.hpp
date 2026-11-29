@@ -194,8 +194,7 @@ inline void initialize(SandboxMode mode = SandboxMode::development) {
         const bool repairing = inheritedSnapToolkitPaths();
         if (repairing) {
             const auto threads = processThreadCount();
-            const auto message = threads == 1 ? snapRepairMessage(scrubInheritedSnapEnvironment())
-                                              : snapRepairSkippedMessage(snapOverriddenNames(), threads);
+            const auto message = threads == 1 ? snapRepairMessage(scrubInheritedSnapEnvironment()) : snapRepairSkippedMessage(snapOverriddenNames(), threads);
             std::fwrite(message.data(), 1, message.size(), stderr);
         }
         // Looked up whether or not something was repaired: one unmarked variable (GIO_MODULE_DIR) can break WebKit alone.
@@ -207,8 +206,9 @@ inline void initialize(SandboxMode mode = SandboxMode::development) {
                 std::string names;
                 for (const auto& name : unmarked)
                     names += (names.empty() ? "" : ", ") + name;
-                log::warn("WebKitGTK: " + names + " hold Snap paths that no editor marked as inherited; left unchanged, see "
-                          "docs/WEBKITGTK.md if WebKit fails to start");
+                log::warn("WebKitGTK: " + names
+                          + " hold Snap paths that no editor marked as inherited; left unchanged, see "
+                            "docs/WEBKITGTK.md if WebKit fails to start");
             }
         }
     }

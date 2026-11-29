@@ -1908,7 +1908,10 @@ try {
         await webFront.cppFunction('test.release')('terminal');
         // The Stop button interrupts a wf run script like Escape: its signal is aborted and it ends with 130.
         terminal.input('wf run coop\r');
-        await eventually(() => rows().some(row => row === 'waiting') && !stop.hidden, () => `The script did not start: ${lastRows(3)}`, {every: 20});
+        // The script starts in a worker that a loaded runner can hold back for seconds: the same limit as a page's start.
+        await eventually(() => rows().some(row => row === 'waiting') && !stop.hidden,
+            () => `The script did not start in ${bootstrapLimitMs / 1000} s: ${lastRows(3)}`,
+            {attempts: bootstrapLimitMs / 20, every: 20});
         stop.click();
         assert(stop.disabled && host.ownerDocument.activeElement === terminal.textarea, 'The Stop button must disable itself and leave the keys in the terminal');
         await editor.whenIdle();

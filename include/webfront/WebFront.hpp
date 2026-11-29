@@ -63,7 +63,7 @@ struct PageRegistration;
 template <typename App>
 class BasicSpace;
 
-inline constexpr std::string_view version = "1.2.0";
+inline constexpr std::string_view version = "1.3.0";
 
 namespace testing {
 /// Test-only access to the connection identifiers of an application; not part of the API.

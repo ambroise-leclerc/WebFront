@@ -33,26 +33,16 @@ const Scenario inspectorsAbsent{"A distribution build registers no inspector fun
                                         app.bootstrap("developer", {.environment = "https://example.test/env.tgz", .integrity = "sha512-abc"});
                                         then("the environment's callbacks exist, and no webfront.inspector.* function", [&] {
                                             require(app.hasCppFunction("webfront.developer.config"));
-                                            for (const auto* name : {"webfront.inspector.containers",
-                                                                     "webfront.inspector.embedded",
-                                                                     "webfront.inspector.watches",
-                                                                     "webfront.inspector.functions",
-                                                                     "webfront.inspector.jsFunctions",
-                                                                     "webfront.inspector.browsers",
-                                                                     "webfront.inspector.bridgeSource",
-                                                                     "webfront.inspector.publishBridge",
-                                                                     "webfront.inspector.bridge",
-                                                                     "webfront.inspector.readPreferences",
-                                                                     "webfront.inspector.savePreferences",
-                                                                     "webfront.inspector.openWindow",
-                                                                     "webfront.inspector.closeWindow",
-                                                                     "webfront.inspector.limits",
-                                                                     "webfront.inspector.children",
-                                                                     "webfront.inspector.changes",
-                                                                     "webfront.inspector.value",
-                                                                     "webfront.inspector.fold",
-                                                                     "webfront.inspector.reset",
-                                                                     "webfront.inspector.write"})
+                                            for (const auto* name : {"webfront.inspector.containers",      "webfront.inspector.embedded",
+                                                                     "webfront.inspector.watches",         "webfront.inspector.functions",
+                                                                     "webfront.inspector.jsFunctions",     "webfront.inspector.browsers",
+                                                                     "webfront.inspector.bridgeSource",    "webfront.inspector.publishBridge",
+                                                                     "webfront.inspector.bridge",          "webfront.inspector.readPreferences",
+                                                                     "webfront.inspector.savePreferences", "webfront.inspector.openWindow",
+                                                                     "webfront.inspector.closeWindow",     "webfront.inspector.limits",
+                                                                     "webfront.inspector.children",        "webfront.inspector.changes",
+                                                                     "webfront.inspector.value",           "webfront.inspector.fold",
+                                                                     "webfront.inspector.reset",           "webfront.inspector.write"})
                                                 require(!app.hasCppFunction(name));
                                         });
                                         then("native code gets no reads of the inspectors either (ADR-027, section 10)", [&] {
