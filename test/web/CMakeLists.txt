@@ -113,6 +113,12 @@ if(UNIX)
     add_test(NAME JasmineRunnerArgumentsAndDeadline COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
         "-DDIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/jasmine-runner-check" -P "${PROJECT_SOURCE_DIR}/test/cmake/CheckJasmineRunner.cmake")
     set_tests_properties(JasmineRunnerArgumentsAndDeadline PROPERTIES TIMEOUT 60)
+
+    # The throwaway XDG roots of a test never hide the real ones from the programs its application starts (#664), with
+    # ctest, the consumers' Jasmine runner, the wf driver and the start-up measurement (stand-in program, under a second).
+    add_test(NAME RealXdgRootsReachTests COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+        "-DDIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/real-xdg-check" -P "${PROJECT_SOURCE_DIR}/test/cmake/CheckRealXdg.cmake")
+    set_tests_properties(RealXdgRootsReachTests PROPERTIES TIMEOUT 20 LABELS fast)
 endif()
 
 # The publication script that archives the files in a release refuses a missing or invalid manifest (needs bash and jq).
@@ -130,7 +136,9 @@ endif()
 # failed", and the pinned bootstrap environment differs from the one built from the sources as soon as they are ahead of
 # the pin. Each group of tests that does not go through RunWfDriver.cmake (which empties its own profile) has a profile of
 # its own, emptied by the fixture WebProfileReset before the tests run.
+include("${PROJECT_SOURCE_DIR}/test/cmake/WebKitGTKTestEnvironment.cmake")
 function(webfront_use_own_profile name group)
+    webfront_export_real_xdg()
     set(directory "${CMAKE_CURRENT_BINARY_DIR}/webkitgtk-profiles/${group}")
     set_property(TEST ${name} APPEND PROPERTY ENVIRONMENT "XDG_DATA_HOME=${directory}/data" "XDG_CACHE_HOME=${directory}/cache"
         "WEBFRONT_TEST_CEF_PROFILE=${directory}/cef")
@@ -441,6 +449,10 @@ if(_browser_tests_available)
         webfront_add_driver_test(WfDriverInstall 0 "install|jasmine-core" OUTPUT "Installed 1 packages" PROVIDES WfDriverInstalled)
         # A failing command: its status, its output and the structured report reach CTest.
         webfront_add_driver_test(WfDriverTestFails 1 "test|fails" OUTPUT "FAILED: 1 spec, 1 failure" REPORT "\"failed\":1" REQUIRES WfDriverInstalled)
+        # A run that the driver's limit ends, before wf test reports its own stage, still names the spec in progress (#730).
+        webfront_add_driver_test(WfDriverTestStage 71 "test|hangs"
+            OUTPUT "time limit of the driver elapsed \\(wf test stage: specs running, 0 specs done, in arithmetic hangs on purpose\\)"
+            COMMAND_TIMEOUT 30 REQUIRES WfDriverInstalled)
         # The entry module is the one environment.json declares, not a fixed name.
         webfront_add_driver_test(WfDriverRenamedEntry 0 "list" RENAME_ENTRY runner.mjs)
         # The pinned bootstrap environment, downloaded and verified at configure time, runs a command by itself.

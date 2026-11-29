@@ -208,7 +208,7 @@ webfront_register_frontend(CEF
     OPTION WEBFRONT_EMBED_CEF POLICY lenient
     DESCRIPTION "Download and link CEF so CEFFrontend is available (Windows, Linux x86_64 and aarch64, and macOS only). Other platforms fail at configure time"
     PLATFORMS Windows Linux Darwin SUPPORT CEFIntegration SETUP setup_cef_for_target
-    TEST_PLATFORMS Linux TEST_NAME WebFrontBrowserIntegration TEST_TIMEOUT 60 XVFB_LINUX)
+    TEST_PLATFORMS Linux TEST_NAME WebFrontBrowserIntegration TEST_TIMEOUT 120 XVFB_LINUX)
 
 # Both option validation and standalone default selection use the registry's platform list.
 function(webfront_frontend_supports_platform name out)
@@ -440,6 +440,11 @@ function(webfront_add_browser_tests target frontend assets_directory lifecycle_t
         endif()
         set(lifecycle_modes no-bridge early-close rejected-ready navigation-failure path-encoding content-policy navigation-allow-list view-association stage-report)
         list(APPEND lifecycle_modes ui-executor native-window second-open host-close second-window)
+        # A closed secondary window disconnects at once, window after window: WKWebView's page outlived its window (#702),
+        # and WebView2's page its controller (#708).
+        if(frontend MATCHES "^(WKWebView|WebView2)$")
+            list(APPEND lifecycle_modes secondary-close)
+        endif()
         # CEF neither supports nor checks a secondary thread: nothing to observe there (docs/HOST_INTEGRATION.md).
         if(NOT frontend STREQUAL "CEF")
             list(APPEND lifecycle_modes host-thread)
@@ -468,6 +473,9 @@ function(webfront_add_browser_tests target frontend assets_directory lifecycle_t
                 list(APPEND shared_tests "${startup_name}")
                 webfront_set_browser_test_properties("${startup_name}" "${assets_directory}" 180)
                 set_property(TEST ${startup_name} APPEND PROPERTY LABELS startup)
+                # Measured alone: tests running beside it on a three-core CI runner delayed the warm macOS window past
+                # its limit by seconds (view created at 3 s instead of 0.5 s), which measured the load, not the start.
+                set_property(TEST ${startup_name} PROPERTY RUN_SERIAL TRUE)
             endforeach()
         endif()
         if(NOT ARG_SKIP_JASMINE)

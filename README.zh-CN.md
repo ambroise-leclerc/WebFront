@@ -22,6 +22,7 @@ WebFront 是一个 C++ UI 框架，用来构建现代、响应式的界面。它
 动画展示 C++ 应用和生命游戏示例。为了便于阅读，终端输出和等待时间有所压缩，预览画面有所放大。[查看下方教程](#从-c-模拟到可分发的生命游戏)。
 
 - **让编程智能体参与开发。** 智能体可通过 MCP 创建界面、安装依赖、预览、测试并嵌入资源。在你授予的权限范围内，它还可以检查正在运行的应用、操作界面并调用指定的 C++ 函数。
+- **实时查看 C++ 状态。** 在开发环境中，检查器显示已注册的 C++ 函数及其调用、已连接的浏览器、锁定的依赖包、桥接状态，以及用 `app.watch` 声明的对象，并在界面运行时持续刷新。见[用生命游戏体验](#5-体验界面)和 [Watches](docs/WATCHES.md)。
 - **锁定开发依赖。** 开发环境固定版本，经 SHA-512 校验后在首次使用时缓存。项目清单和锁文件记录团队与智能体共同使用的依赖。
 - **为现有 C++ 软件添加界面。** 保留事件循环、工作线程、设备控制和 SIMD 或 CUDA 计算。界面可以打开在原生窗口或系统浏览器中，也可以同时运行多个应用或窗口。见[宿主集成指南](docs/HOST_INTEGRATION.md)。
 - **直接传输数值数据。** 类型化数组和压缩位集通过二进制 WebSocket 桥接传输，无需转换成 JSON 或 Base64。见[异步执行模型](docs/ASYNC_EXECUTION.md)。
@@ -279,7 +280,7 @@ wf dev ui/main.tsx
 - `wf create life` 将可编辑的 [TSX 和 CSS 模板](examples/life/ui)写入 `ui/`，已有目录会保留。参数是模板名。`wf create app` 可为新项目生成最小的 TypeScript 界面。
 - `wf init` 写入 `webfront.project.json`。其他命令从该清单读取依赖、入口、资源提供器、脚本和权限。
 - `wf install` 从包仓库解析依赖，校验完整性，并将确切版本写入 `webfront-packages.lock.json`。安装过程不会执行软件包的安装脚本。`wf restore` 可在其他机器上按锁文件重建缓存，`wf restore --offline` 可离线验证缓存。
-- `wf dev` 用 esbuild-wasm 编译 TSX，在应用中打开界面，并在保存源码后重新构建。构建错误会显示在终端和预览上，预览保留最近一次成功的版本。按 Ctrl+C 停止。若只需编译一次，可运行 `wf build`。
+- `wf dev` 用 esbuild-wasm 编译 TSX，在应用中打开界面，并在保存源码后重新构建。构建错误会显示在终端和预览上，预览保留最近一次成功的版本。按 Esc 键或终端的 Stop 按钮停止。若只需编译一次，可运行 `wf build`。
 
 用常用编辑器修改 `life-project/ui/main.tsx` 和 `style.css`。React 绘制网格和控件，每一代的计算都等待 C++ 回调完成。
 
@@ -345,6 +346,21 @@ wf test
 
 可以播放、暂停、单步演进、绘制细胞、切换图案、调整速度或切换到俯视图。代数和活细胞计数来自 C++ 模拟。同一时刻最多有一个演进请求。请求失败时，播放停止，界面显示错误。
 
+**边运行边观察 C++ 一侧。** 右键单击 WebFront 标签页，选择 **C++ state ▸ Watches**：面板在浮动窗口中打开，也可以分离到游戏旁的原生窗口。展开 `grid` watch：它的值是 C++ 最近计算的 `std::vector<std::string>`，游戏运行时持续刷新，变化的行会高亮显示。`generations` watch 可写，可以直接编辑它的值。
+
+<img src="docs/images/life-watches.gif" width="100%" alt="生命游戏在原生窗口中运行，旁边的 Watches 面板显示 grid 和 generations 两个 watch 的值，每一代都会刷新，变化的行高亮显示">
+
+[LifeWatches.hpp](examples/life/LifeWatches.hpp) 声明了这两个 watch。WebFront 调用访问函数，由访问函数先获取应用的锁，再把对象传给 `visit`：
+
+```cpp
+auto gridWatch = app.watch("grid", [&observed](inspect::Visit<const std::vector<std::string>> visit) {
+    std::scoped_lock lock{observed.mutex};
+    visit(observed.grid);
+});
+```
+
+同一菜单还可打开 **Functions**（每个 `cppFunction` 的 TypeScript 签名、调用次数、失败和耗时）、**Browsers and tasks**、**Packages** 和 **Bridge**（待完成的调用、被拒绝的 Promise）。检查器只存在于开发环境中：发行构建中 `watch` 不注册任何内容。见[检查器](docs/DEVELOPER_ENVIRONMENT.md#the-page-interface-and-floating-terminal)和 [Watches](docs/WATCHES.md)。
+
 ### 6. 嵌入界面以供分发
 
 在 `webfront.project.json` 中声明入口和资源提供器（`"entries": {"main": "ui/main.tsx"}` 和 `"providers": {"LifeUI": {"entry": "main", "output": "generated/LifeUI.hpp"}}`），也可以在应用内终端中直接传入参数。
@@ -404,13 +420,14 @@ app.shutdown();
 - **可见。** 应用输出 MCP 地址，窗口中的终端显示授权信息，`wf help` 也会提示。还可以在窗口标题中加上标记。
 - **可发现。** 各运行实例将地址和私有 `mcp.json` 的路径写入用户级记录。令牌存于配置文件，不出现在发现记录里。可用 `claude --mcp-config PATH/mcp.json` 或兼容的 MCP 客户端连接。`wf create` 生成的 `AGENTS.md` 会说明连接方法。
 - **有明确边界。** 每项操作单独授权，回调只可通过列出的确切名称调用。原生代码用超时机制停止卡住的渲染器。项目代码仍以用户权限执行，自动化不提供沙箱。
+- **可读取状态。** 授予 `state` 权限后，智能体可读取检查器显示的内容（已注册函数、浏览器和任务、watch），但从不写入。
 - **按需启用。** 接口集中在一个头文件中。未调用 `enableAutomation` 的应用不会注册自动化功能或监听连接。发行构建（`WEBFRONT_DISTRIBUTION`）禁止编译此功能。
 
 权限、回调、发现机制、超时和 MCP 配置见[自动化指南](docs/AUTOMATION.md#automating-your-own-application)。
 
 ## 生产项目功能
 
-除基本桥接外，WebFront 还提供[由应用管理生命周期的协程及取消机制](docs/ASYNC_EXECUTION.md)、向已连接浏览器广播消息、[C++ DOM 岛](docs/DOM.md)、[表单及 TypeScript 声明](docs/FORMS.md)，以及可选的 [React store 和 `Island` 适配器](docs/REACT.md)。各组件可独立采用，核心无需 React。
+除基本桥接外，WebFront 还提供[由应用管理生命周期的协程及取消机制](docs/ASYNC_EXECUTION.md)、向已连接浏览器广播消息、在单个进程中服务多个独立用户的[应用空间](docs/SPACES.md)、[C++ DOM 岛](docs/DOM.md)、[表单及 TypeScript 声明](docs/FORMS.md)，以及可选的 [React store 和 `Island` 适配器](docs/REACT.md)。各组件可独立采用，核心无需 React。
 
 版本历史、迁移说明和破坏性变更见[更新记录](docs/CHANGELOG.md)。为生产环境选择平台或前端前，可查看[项目状态](docs/PROJECT_STATUS.md)中的验证范围和限制。
 

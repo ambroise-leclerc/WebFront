@@ -23,6 +23,7 @@ Une fois l’interface prête, embarquez ses ressources dans l’exécutable. Vo
 L'animation présente le programme C++ et l'interface ; les temps d'attente sont condensés et l'aperçu agrandi pour la lisibilité. Le [parcours ci-dessous](#jeu-de-la-vie--du-calcul-c-à-lapplication-native) utilise les sources compilées du dépôt.
 
 - **Développez avec un agent.** Via MCP, il peut créer l’interface, installer les paquets, afficher un aperçu, lancer les tests et embarquer les ressources. Selon les droits que vous lui accordez, il peut aussi inspecter l’application en cours d’exécution, interagir avec son interface et appeler les fonctions C++ de votre choix. [Développer avec un agent →](#développer-avec-un-agent) · [Automatisation →](#laisser-un-agent-piloter-votre-application)
+- **Voyez votre état C++ en direct.** Dans l’environnement de développement, des inspecteurs montrent les fonctions C++ enregistrées et leurs appels, les navigateurs connectés, les paquets verrouillés, la passerelle et les objets que vous déclarez avec `app.watch`, rafraîchis pendant que l’interface tourne. [Essayer avec le jeu de la vie →](#5-essayer-le-résultat) · [Watches →](docs/WATCHES.md)
 - **Retrouvez les mêmes dépendances sur chaque poste.** La version de l’environnement de développement est épinglée. Son intégrité est vérifiée par SHA-512 et il est mis en cache au premier lancement. Le manifeste et le fichier de verrouillage fixent les dépendances pour toute l’équipe et ses agents. [Environnement de développement →](docs/DEVELOPER_ENVIRONMENT.md)
 - **Ajoutez une interface à un logiciel C++ existant.** Gardez la maîtrise de votre boucle d’événements, de vos threads de travail, de vos appareils et de vos calculs SIMD ou CUDA. Ouvrez une fenêtre native ou utilisez le navigateur du système, et faites tourner plusieurs applications ou fenêtres côte à côte. [Intégration à l’application hôte →](docs/HOST_INTEGRATION.md)
 - **Transférez directement les données numériques.** Les tableaux typés et les ensembles de bits compactés transitent par une passerelle WebSocket binaire, sans conversion en JSON ou en base64. Coroutines, futures et senders relient les appels asynchrones de l’interface aux traitements natifs. [Modèle d’exécution →](docs/ASYNC_EXECUTION.md)
@@ -235,7 +236,7 @@ wf dev ui/main.tsx
 
 `wf create life` écrit le [starter TSX et CSS](examples/life/ui) dans `ui/` sans écraser un répertoire existant. `wf init` crée le manifeste `webfront.project.json`. `wf install` résout et vérifie les paquets, puis verrouille leurs versions dans `webfront-packages.lock.json`, sans lancer de scripts d'installation. `wf restore` reconstruit le cache depuis ce verrou ; `wf restore --offline` le vérifie sans réseau.
 
-`wf dev` compile le TSX avec esbuild-wasm, ouvre l'interface et la reconstruit à chaque sauvegarde. Les erreurs apparaissent dans le terminal et l'aperçu, qui conserve sa dernière version valide. Ctrl+C l'arrête ; `wf build` compile une fois.
+`wf dev` compile le TSX avec esbuild-wasm, ouvre l'interface et la reconstruit à chaque sauvegarde. Les erreurs apparaissent dans le terminal et l'aperçu, qui conserve sa dernière version valide. Échap ou le bouton Stop du terminal l'arrête ; `wf build` compile une fois.
 
 Éditez `life-project/ui/main.tsx` et `style.css` avec votre éditeur habituel. React dessine la grille ; chaque génération attend C++ :
 
@@ -308,6 +309,21 @@ wf check
 
 Lancez ou suspendez la simulation, avancez d'une génération, dessinez des cellules, changez de motif, de vitesse ou de vue. Les compteurs reflètent le calcul C++. Une seule demande de génération est en cours à la fois ; un échec arrête la lecture et s'affiche dans l'interface.
 
+**Regardez le côté C++ pendant la partie.** Un clic droit sur l'onglet WebFront, puis **C++ state ▸ Watches** : le panneau s'ouvre dans une fenêtre flottante, ou détaché dans une fenêtre native à côté du jeu. Dépliez la watch `grid` : sa valeur, le `std::vector<std::string>` que C++ a calculé en dernier, est rafraîchie pendant la partie et les lignes modifiées sont surlignées. La watch `generations` est modifiable : éditez sa valeur sur place.
+
+<img src="docs/images/life-watches.gif" width="100%" alt="Le jeu de la vie dans sa fenêtre native, pendant que le panneau Watches à côté montre les valeurs des watches grid et generations, rafraîchies à chaque génération, les lignes modifiées surlignées">
+
+[LifeWatches.hpp](examples/life/LifeWatches.hpp) déclare les deux watches ; WebFront appelle le visiteur, qui prend le verrou de l'application avant de passer l'objet à `visit` :
+
+```cpp
+auto gridWatch = app.watch("grid", [&observed](inspect::Visit<const std::vector<std::string>> visit) {
+    std::scoped_lock lock{observed.mutex};
+    visit(observed.grid);
+});
+```
+
+Le même menu ouvre **Functions** (chaque `cppFunction` avec sa signature TypeScript, ses appels, échecs et durées), **Browsers and tasks**, **Packages** et **Bridge** (appels en attente, Promises rejetées). Les inspecteurs n'existent que dans l'environnement de développement : dans une build de distribution, `watch` n'enregistre rien. Voir [les inspecteurs](docs/DEVELOPER_ENVIRONMENT.md#the-page-interface-and-floating-terminal) et [Watches](docs/WATCHES.md).
+
 ### 6. Embarquer pour distribuer
 
 Déclarez l'entrée et le provider dans le manifeste (`"entries": {"main": "ui/main.tsx"}` et `"providers": {"LifeUI": {"entry": "main", "output": "generated/LifeUI.hpp"}}`), ou passez-les explicitement :
@@ -367,6 +383,7 @@ app.shutdown();
 - **Visible.** L'application affiche son URL MCP, et le terminal annonce les autorisations.
 - **Découvrable.** Chaque instance en cours publie son URL et le chemin de son `mcp.json` privé dans un enregistrement par utilisateur, jamais le jeton ; `claude --mcp-config PATH/mcp.json` ou tout client MCP s'y connecte.
 - **Borné.** Chaque opération demande son autorisation ; seuls les callbacks nommément déclarés sont appelables. Des délais natifs arrêtent un renderer bloqué. Le code du projet conserve les droits de l'utilisateur : ce n'est pas un sandbox.
+- **État lisible.** Avec l'autorisation `state`, l'agent lit ce que montrent les inspecteurs (fonctions enregistrées, navigateurs et tâches, watches), sans jamais écrire.
 - **Optionnel.** Sans `enableAutomation`, rien n'est enregistré et aucun port n'est ouvert ; une build de distribution (`WEBFRONT_DISTRIBUTION`) refuse de le compiler.
 
 Le [guide d'automation](docs/AUTOMATION.md#automating-your-own-application) décrit permissions, découverte, délais et profil MCP.

@@ -350,6 +350,7 @@ struct Session {
             send<void>(view, "setUIDelegate:", static_cast<id>(nullptr));
             send<void>(view, "stopLoading");
             attach(view, nullptr);
+            endPage();
         }
         if (window) {
             send<void>(window, "setDelegate:", static_cast<id>(nullptr));
@@ -375,6 +376,23 @@ struct Session {
             attach(delegate, nullptr);
             send<void>(delegate, "release");
         }
+    }
+
+    /// Ends the view's page now, and with it the page's connection (#702). Releasing the view ends it only when the last
+    /// reference goes, and the system may hold one for a long while (an autorelease pool, an animation of the closing
+    /// window, a pending transaction): the closed inspector window of the developer journey stayed connected for more than
+    /// thirty seconds on the macOS runner. WebKit closes its page with `_close`, which it answers to since macOS 10.10 but
+    /// declares only in its private headers: it is called only when this runtime answers to it. Otherwise the view leaves the
+    /// document for an empty one, which stops the document's connections as it unloads (its delegates are already gone, so
+    /// no policy is asked for that navigation).
+    void endPage() noexcept {
+        if (send<BOOL>(view, "respondsToSelector:", sel_registerName("_close"))) {
+            send<void>(view, "_close");
+            return;
+        }
+        Object blank(text("about:blank"));
+        if (const auto address = send(type("NSURL"), "URLWithString:", blank.get()))
+            send(view, "loadRequest:", send(type("NSURLRequest"), "requestWithURL:", address));
     }
 
     /// Makes the window opaque, once: at the page's first frame, or when the delay has expired.
@@ -522,12 +540,16 @@ struct Session {
         send<void>(configuration.get(), "setWebsiteDataStore:", sharedDataStore ? sharedDataStore : send(type("WKWebsiteDataStore"), "nonPersistentDataStore"));
         // Hidden content otherwise suspends once its load event completes. Use the public macOS 14+ preference
         // so asynchronous bridge/Worker work and close requests keep progressing without a visible native window.
-        if (!options.visible) {
+        // A secondary window too: closing it hides it before its view is released, and an occluded one is inactive all
+        // along; suspended, its page would not end when the view is released, and its connection would outlive the window.
+        if (!options.visible || secondary) {
             const auto preferences = send(configuration.get(), "preferences");
             const auto selector    = sel_registerName("setInactiveSchedulingPolicy:");
-            if (!send<BOOL>(preferences, "respondsToSelector:", selector))
+            if (send<BOOL>(preferences, "respondsToSelector:", selector))
+                send<void>(preferences, "setInactiveSchedulingPolicy:", 2L);  // WKInactiveSchedulingPolicyNone
+            else if (!options.visible)
                 throw std::runtime_error("WKWebView: hidden sessions require macOS 14 or later (inactiveSchedulingPolicy)");
-            send<void>(preferences, "setInactiveSchedulingPolicy:", 2L);  // WKInactiveSchedulingPolicyNone
+            // A visible secondary window on macOS 13 keeps the default policy, the only one that system has.
         }
         if (!options.launch.secret.empty()) {
             // At the start of every document, in the main frame only: the script itself checks the origin.
@@ -997,6 +1019,29 @@ inline void contentProcessTerminated(id self, SEL, id) {
         s->fail("web content process terminated");
 }
 
+/// Why WebKit ended the web content process, in words (`_WKProcessTerminationReason`, WebKit's private headers).
+inline std::string contentTerminationReason(long reason) {
+    switch (reason) {
+        case 0:
+            return "it exceeded its memory limit";
+        case 1:
+            return "it exceeded its CPU limit";
+        case 2:
+            return "at the request of the application";
+        case 3:
+            return "it crashed, a fault of the WebKit engine rather than of the page (see its com.apple.WebKit.WebContent crash report)";
+        default:
+            return "reason " + std::to_string(reason);
+    }
+}
+
+// What the page's end of an engine fault looks like (#706): WebKit calls this private method of the navigation delegate,
+// with the reason, instead of webViewWebContentProcessDidTerminate:, which remains for a WebKit that would not call it.
+inline void contentProcessTerminatedWithReason(id self, SEL, id, long reason) {
+    if (auto s = session(self))
+        s->fail("web content process terminated: " + contentTerminationReason(reason));
+}
+
 inline void addApplicationMethods(Class cls) {
     addMethod(cls, "windowWillClose:", sessionClosed, "v@:@");
     addMethod(cls, "webViewDidClose:", sessionClosed, "v@:@");
@@ -1132,6 +1177,7 @@ inline void addNavigationMethods(Class cls) {
     addMethod(cls, "webView:didFailProvisionalNavigation:withError:", failed, "v@:@@@");
     addMethod(cls, "webView:didFailNavigation:withError:", failed, "v@:@@@");
     addMethod(cls, "webViewWebContentProcessDidTerminate:", contentProcessTerminated, "v@:@");
+    addMethod(cls, "_webView:webContentProcessDidTerminateWithReason:", contentProcessTerminatedWithReason, "v@:@q");
 }
 
 inline Class delegateClass() {
@@ -1172,6 +1218,10 @@ struct WindowHooks {
             dispatch_get_main_queue(),
             nullptr,
             +[](void*) {
+                // A block of the main queue has no autorelease pool of its own: without an event, the loop's pool is not
+                // drained, and what the window's closure autoreleased would keep its view, hence its page and its
+                // connection, until the next event of the application.
+                Object pool(send(type("NSAutoreleasePool"), "new"));
                 reapSecondaryWindows();
             });
     }
@@ -1207,6 +1257,7 @@ inline void openSecondary(std::string_view address, std::string_view port, std::
             options.inherit(primary.options);
             auto child             = std::make_shared<Session>(applicationUrl(address, port, page, options.launch.origin), std::move(options));
             child->secondary       = true;
+            child->trace.label     = std::string(page);  // its milestones are told from the first window's (#716)
             child->sharedDataStore = send(send(primary.view, "configuration"), "websiteDataStore");
             child->create();
             return child;
@@ -1249,6 +1300,9 @@ inline void open(std::string_view address, std::string_view port, std::string_vi
                                                                          dispatch_get_main_queue(),
                                                                          &host,
                                                                          +[](void* context) {
+                                                                             // Its own pool, as for the reaping above: the work posted to the interface
+                                                                             // thread (closing a secondary window) releases what it autoreleased when it ends.
+                                                                             Object pool(send(type("NSAutoreleasePool"), "new"));
                                                                              static_cast<UIExecutorHost*>(context)->drain();
                                                                          });
                                                                  },

@@ -1,9 +1,11 @@
 // The layout of the developer page: the terminal alone while the project has no interface, then the interface over the
 // whole window with the terminal in a floating, movable window that a tab on the right edge opens and collapses. The terminal is mounted
 // once in its window and never moves in the document afterwards: collapsing only hides it, so the session, a running
-// command, the line being typed and the scrollback are kept. The interface stays in the preview frame.
+// command, the line being typed and the scrollback are kept. The interface stays in the preview frame. The tab also has a
+// context menu (menu.mjs): the terminal and the inspectors of the application's state.
 import {call, readProject, publish} from './io.mjs';
 import {parseShortcut, defaultTerminalShortcut, parseManifest, manifestPath} from './manifest.mjs';
+import {createTabMenu, inspectorMenus, readInspectorAccess, accessReasons, menuStyles, isMenuKey} from './menu.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -162,6 +164,50 @@ export function placeStore(bridge, delay = 300) {
     };
 }
 
+// --- Floating window --------------------------------------------------------------------------------------------
+
+/**
+ * Makes `panel` a window that its title `bar` moves: by dragging it (the pointer is captured, so that the interface under
+ * the window does not take the moves), or with the arrow keys on the focused bar, Shift resizing it; the corner handle of
+ * CSS `resize` resizes it with the pointer. A control of the bar (a button) does not start a move. `shown()` is the
+ * displayed rectangle, `choose(rect)` makes a new one the chosen place, `viewport()` gives the room, and `shownNow()`
+ * whether the window is displayed (a hidden one does not take the sizes its element reports). The terminal's window and
+ * the inspector's share it.
+ */
+export function windowControls({view, bar, panel, shown, choose, viewport, shownNow}) {
+    // One move at a time, by the pointer that started it: a second finger on the bar neither takes the move over nor ends it.
+    let grip = null;
+    bar.addEventListener('pointerdown', event => {
+        if (grip || event.button !== 0 || event.target.closest?.('button')) return;
+        const rect = shown();
+        grip = {id: event.pointerId, x: event.clientX - rect.x, y: event.clientY - rect.y};
+        try { bar.setPointerCapture(event.pointerId); }
+        catch { /* a pointer that is already gone: the move ends with it */ }
+        event.preventDefault();
+        bar.focus();
+    });
+    bar.addEventListener('pointermove', event => {
+        if (grip?.id === event.pointerId) choose({...shown(), x: event.clientX - grip.x, y: event.clientY - grip.y});
+    });
+    const release = event => { if (grip?.id === event.pointerId) grip = null; };
+    bar.addEventListener('pointerup', release);
+    bar.addEventListener('pointercancel', release);
+    bar.addEventListener('lostpointercapture', release);
+    bar.addEventListener('keydown', event => {
+        if (event.target !== bar) return;
+        const rect = keyboardRect(shown(), event, viewport());
+        if (!rect) return;
+        event.preventDefault();
+        choose(rect);
+    });
+    // The corner handle (CSS resize) writes the size on the element: it becomes the chosen one.
+    new view.ResizeObserver(() => {
+        if (!shownNow()) return;
+        const rect = shown(), width = panel.offsetWidth, height = panel.offsetHeight;
+        if (width && height && (width !== rect.width || height !== rect.height)) choose({...rect, width, height});
+    }).observe(panel);
+}
+
 // --- Page ------------------------------------------------------------------------------------------------------
 
 // The WebFront swallow, shipped in the environment, in the colours of the tab.
@@ -200,7 +246,7 @@ ${floating} .webfront-terminal-bar{display:flex}
 @keyframes webfront-terminal-working{to{opacity:.35}}
 @media (prefers-reduced-motion:reduce){.webfront-terminal-status{animation:none!important}}
 :root[${attribute}=terminal] .webfront-terminal-toggle,:root[${attribute}=terminal] .webfront-interface{display:none}
-`;
+${menuStyles}`;
 
 const layouts = new WeakMap();
 /** Whether a workspace already lays out this preview frame: a page has one, whatever the terminals mounted in it. */
@@ -213,11 +259,14 @@ export const layoutState = frame => layouts.get(frame)?.workspace?.state;
 
 /**
  * Lays the page out around the terminal's `element` and the preview `frame`, which starts hidden. Call it before the
- * terminal opens in `element`, then attach({focus, fit}) with the functions that focus the terminal and fit it to `element`.
+ * terminal opens in `element`, then attach({focus, fit, stop}) with the functions that focus the terminal and fit it to `element`,
+ * and the terminal's Stop button, which the workspace puts in the floating window's bar.
  * The result gives the `state`, `interfaceExists` (the page opened on an existing interface, to load in the frame),
  * the `status` shown on the tab and command(running) to say that a command runs, toggle(), open({focus}) and close(), `button` and `panel`, the `shortcut` in use ("F9") and placeSaved().
+ * The tab's context menu (menu.mjs) is `menu`, and `inspectorAccess` resolves to what webfront.inspector.containers()
+ * allowed. `openInspector(panel)`, when given, opens an inspector panel; without it the menu says they cannot open yet.
  */
-export async function createWorkspace({bridge, element, frame}) {
+export async function createWorkspace({bridge, element, frame, openInspector = null}) {
     const layout = {workspace: null};
     layouts.set(frame, layout);
     const page = element.ownerDocument, view = page.defaultView, root = page.documentElement;
@@ -227,8 +276,10 @@ export async function createWorkspace({bridge, element, frame}) {
     const viewport = () => ({width: root.clientWidth, height: root.clientHeight});
     let state = initialState(interfaceExists);
     let place = remembered;  // as chosen; what is displayed is fitted to the viewport
-    let focusTerminal = () => {}, fitTerminal = () => {};
+    let focusTerminal = () => {}, fitTerminal = () => {}, stopButton = null;
     const session = {command: false, dev: null};
+    // Asked once: whether this page may reach the inspectors does not change while its connection lives.
+    let access = null;
 
     const style = page.createElement('style');
     style.textContent = styles;
@@ -272,16 +323,25 @@ export async function createWorkspace({bridge, element, frame}) {
     const shown = () => clampRect(place ?? defaultRect(viewport()), viewport());
     function render() {
         root.setAttribute(attribute, state);
+        if (state === State.terminal) menu.close({focus: false});  // the tab is hidden with the interface
         const open = state === State.floating;
         button.setAttribute('aria-expanded', String(open));
         const status = tabStatus(session), words = statusText(status);
         button.dataset.status = status;
         button.setAttribute('aria-label', `${open ? 'Hide' : 'Show'} the WebFront terminal${words && `: ${words}`}`);
         button.title = `${open ? 'Hide' : 'Show'} the terminal (${keys})${words && `: ${words}`}`;
+        placeStop();
         const rect = state === State.terminal ? null : shown();
         Object.assign(panel.style, rect ? {left: `${rect.x}px`, top: `${rect.y}px`, width: `${rect.width}px`, height: `${rect.height}px`}
             : {left: '', top: '', width: '', height: ''});
         fitTerminal();  // its window may have changed size
+    }
+    // The Stop button of the terminal (runtime.mjs) is in the window's bar, before the close button, while the bar shows;
+    // over the terminal's corner while the terminal fills the window.
+    function placeStop() {
+        if (!stopButton) return;
+        if (state === State.terminal) { if (stopButton.parentNode !== element) element.append(stopButton); }
+        else if (stopButton.nextSibling !== closeButton) bar.insertBefore(stopButton, closeButton);
     }
     function choose(rect) {
         place = clampRect(rect, viewport());
@@ -298,7 +358,28 @@ export async function createWorkspace({bridge, element, frame}) {
         else focusTerminal();
     }
 
-    button.addEventListener('click', () => apply('toggle'));
+    // The context menu: the terminal, and the inspectors when this page reaches them (ADR-027, section 8).
+    const inspectorReason = () => !access ? accessReasons.checking : access.reason || (openInspector ? '' : accessReasons.noInspector);
+    const menu = createTabMenu({
+        button,
+        entries: [
+            {id: 'terminal', label: 'Terminal', hint: keys, keys: keys.replace('Ctrl', 'Control')},
+            ...inspectorMenus.map(group => ({...group, children: group.children.map(panel => ({...panel, reason: inspectorReason}))})),
+        ],
+        activate: id => {
+            if (id === 'terminal') {
+                if (state === State.floating) focusTerminal(); else apply('open');
+            } else if (!inspectorReason()) openInspector(id);
+        },
+    });
+
+    const inspectorAccess = readInspectorAccess(bridge).then(result => {
+        access = result;
+        menu.refresh();  // a submenu opened while C++ was asked still says it is checking
+        return result;
+    });
+    // A long press that opened the menu ends with a click: it does not also toggle the terminal.
+    button.addEventListener('click', () => { if (!menu.consumeClick()) apply('toggle'); });
     closeButton.addEventListener('click', () => apply('close'));
     // Only a published preview loaded in the frame is an interface. wf dev also unhides the frame to show the diagnostic
     // of a failed build: before any preview, the frame stays out of the page and the terminal, which prints the
@@ -314,8 +395,11 @@ export async function createWorkspace({bridge, element, frame}) {
     // The listener is the first of its window (below), so the application's ones never see the shortcut.
     const onKey = event => {
         if (!isToggleKey(event, shortcut) || state === State.terminal) return;
+        // On the focused tab, a shortcut that is also a menu key (Shift+F10 in the manifest) opens the tab's menu.
+        if (event.target === button && isMenuKey(event)) return;
         event.preventDefault();
         event.stopImmediatePropagation();
+        menu.close({focus: false});
         apply('toggle');
     };
     view.addEventListener('keydown', onKey, true);
@@ -352,36 +436,7 @@ export async function createWorkspace({bridge, element, frame}) {
     // is installed ahead of the application's. A frame that the application embeds gets it once it is seen here.
     frame.addEventListener('webfront-preview-window', () => watchWindow(frame.contentWindow));
 
-    // Moving: the pointer is captured, so that the interface under the window does not take the moves.
-    let grip = null;
-    bar.addEventListener('pointerdown', event => {
-        if (event.button !== 0 || event.target === closeButton) return;
-        const rect = shown();
-        grip = {x: event.clientX - rect.x, y: event.clientY - rect.y};
-        try { bar.setPointerCapture(event.pointerId); }
-        catch { /* a pointer that is already gone: the move ends with it */ }
-        event.preventDefault();
-        bar.focus();
-    });
-    bar.addEventListener('pointermove', event => {
-        if (grip) choose({...shown(), x: event.clientX - grip.x, y: event.clientY - grip.y});
-    });
-    const release = () => { grip = null; };
-    bar.addEventListener('pointerup', release);
-    bar.addEventListener('pointercancel', release);
-    bar.addEventListener('keydown', event => {
-        if (event.target !== bar) return;
-        const rect = keyboardRect(shown(), event, viewport());
-        if (!rect) return;
-        event.preventDefault();
-        choose(rect);
-    });
-    // The corner handle (CSS resize) writes the size on the element: it becomes the chosen one.
-    new view.ResizeObserver(() => {
-        if (state !== State.floating) return;
-        const rect = shown(), width = panel.offsetWidth, height = panel.offsetHeight;
-        if (width && height && (width !== rect.width || height !== rect.height)) choose({...rect, width, height});
-    }).observe(panel);
+    windowControls({view, bar, panel, shown, choose, viewport, shownNow: () => state === State.floating});
     view.addEventListener('resize', render);
 
     render();
@@ -393,10 +448,12 @@ export async function createWorkspace({bridge, element, frame}) {
             session.command = Boolean(running);
             render();
         },
-        interfaceExists, button, panel, bar, shortcut: keys,
-        attach({focus, fit = () => {}}) {
+        interfaceExists, button, panel, bar, shortcut: keys, menu, inspectorAccess,
+        attach({focus, fit = () => {}, stop = null}) {
             focusTerminal = focus;
             fitTerminal = fit;
+            stopButton = stop;
+            placeStop();
             if (state === State.interface) frame.focus(); else focus();
         },
         toggle: () => apply('toggle'),

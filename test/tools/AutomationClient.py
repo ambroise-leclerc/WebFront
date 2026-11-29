@@ -25,8 +25,11 @@ import urllib.parse
 class Client:
     """MCP over the Streamable HTTP listener of an application, from its private mcp.json."""
 
-    def __init__(self, configuration, timeout=30):
-        self.timeout = timeout  # seconds for the session to become ready and for one operation to finish
+    def __init__(self, configuration, timeout=30, startup=90):
+        self.timeout = timeout  # seconds for one operation to finish
+        # Seconds for the session to become ready. Each launch starts its own WebView2 browser process on a new profile
+        # (host_environment): on a loaded Windows runner its first page takes far longer than a warm one (#720).
+        self.startup = max(startup, timeout)
         server = json.loads(pathlib.Path(configuration).read_text())["mcpServers"]["webfront"]
         assert server["type"] == "http", server
         self.url = urllib.parse.urlsplit(server["url"])
@@ -80,14 +83,14 @@ class Client:
         assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
         return result["structuredContent"]
 
-    def initialize(self):
+    def initialize(self, tools=4):
         result = self.send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                           "clientInfo": {"name": "WebFront-regression", "version": "1"}})
         assert result["protocolVersion"] == "2025-11-25", result
         assert "webfront.session" in result["instructions"], result
         self.send("notifications/initialized", notification=True)
-        assert len(self.send("tools/list")["tools"]) == 4
-        end = time.monotonic() + self.timeout
+        assert len(self.send("tools/list")["tools"]) == tools
+        end = time.monotonic() + self.startup
         while time.monotonic() < end:
             state = self.tool("session")
             if state["state"] == "ready":
@@ -168,6 +171,21 @@ def raw_request(port, text):
     return int(answer.split(b" ", 2)[1])
 
 
+def host_environment(base, profile, temporary):
+    """The environment of one launch: every browser profile private to it.
+
+    WebView2 shares one browser process between the applications that use the same user data folder, and without
+    WEBFRONT_TEST_WEBVIEW2_PROFILE every automation_host takes the same default folder (derived from its executable).
+    A launch then joined the browser process of a host that another scenario, or the previous launch, was closing, and
+    lost its window with that process: the session closed and its MCP listener with it (#720)."""
+    profile = pathlib.Path(profile)
+    environment = dict(base, XDG_DATA_HOME=str(profile / "data"), XDG_CACHE_HOME=str(profile / "cache"),
+                       WEBFRONT_TEST_CEF_PROFILE=str(profile / "cef"), WEBFRONT_TEST_WEBVIEW2_PROFILE=str(profile / "webview2"))
+    # Chromium puts its singleton Unix socket in TMPDIR: a short private directory keeps it below sockaddr_un's limit.
+    environment.update(TMPDIR=str(temporary), TEMP=str(temporary), TMP=str(temporary))
+    return environment
+
+
 class Host:
     """automation_host: an application that enabled automation, launched with its own browser profile."""
 
@@ -182,10 +200,10 @@ class Host:
         self.base = ["--project", str(project), "--environment", environment or args.environment,
                      "--integrity", integrity or json.loads(pathlib.Path(args.provision).read_text())["integrity"],
                      "--registry-dir", args.registry]
-        env = dict(os.environ, XDG_DATA_HOME=str(profile / "data"), XDG_CACHE_HOME=str(profile / "cache"),
-                   WEBFRONT_TEST_CEF_PROFILE=str(profile / "cef"))
-        # Chromium puts its singleton Unix socket in TMPDIR: a short private directory keeps it below sockaddr_un's limit.
-        env.update(TMPDIR=temporary, TEMP=temporary, TMP=temporary)
+        env = host_environment(os.environ, profile, temporary)
+        # Each launch is announced in the log that the hosts of a scenario share, so that a failure names its own lines.
+        log.write(f"--- {name} ---\n")
+        log.flush()
         # Closing its standard input closes the application's window (stop()).
         self.process = subprocess.Popen([args.host, *self.base, "--sessions", str(self.sessions), *extra],
                                         stdin=subprocess.PIPE, stdout=log, stderr=log, text=True, env=env)
@@ -250,6 +268,49 @@ def install(args, project):
     assert installed.returncode == 0, installed.stdout + installed.stderr
 
 
+def operation_archive(args, root, name, body, startup_gap):
+    """The environment archive with the operation body replaced by `body`; with `startup_gap`, its startup is delayed past
+    the operation's deadline and a bridge RangeError consumes a JS sequence first. Returns (archive, integrity)."""
+    environment = root / f"{name}-environment.tgz"
+    replaced = False
+    with tarfile.open(args.environment, "r:gz") as archive, tarfile.open(environment, "w:gz", compresslevel=1) as output:
+        for member in archive.getmembers():
+            data = archive.extractfile(member).read() if member.isfile() else None
+            if member.name == "package/runtime.mjs":
+                # Locate the named export, rather than hard-coding a minifier's local identifier.
+                exports = re.findall(rb"([A-Za-z_$][A-Za-z0-9_$]*) as runNonInteractive(?=[,}])", data)
+                assert len(exports) == 1, "The watchdog fixture needs the real runNonInteractive export"
+                data += b"\n" + exports[0] + body
+                if startup_gap:
+                    connect = re.findall(rb"([A-Za-z_$][A-Za-z0-9_$]*) as connectAutomation(?=[,}])", data)
+                    assert len(connect) == 1
+                    # A bridge RangeError (a message past the bridge's maximum, lowered for this call) consumes a JS
+                    # sequence without reaching native code.
+                    data += (b"\nconst beforeGap=" + connect[0] + b";" + connect[0] +
+                             b"=context=>{const limit=context.bridge.maxMessageBytes;context.bridge.maxMessageBytes=70000;"
+                             b"void context.call('poll','x'.repeat(70000)).then(()=>window.close(),"
+                             b"()=>{context.bridge.maxMessageBytes=limit;beforeGap(context);});};")
+                    # Only this startup test needs a delay longer than the operation's two-second deadline.
+                    data = b"await new Promise(resolve => setTimeout(resolve,3000));\n" + data
+                member.size = len(data)
+                replaced = True
+            output.addfile(member, io.BytesIO(data) if data is not None else None)
+    assert replaced
+    return environment, "sha512-" + base64.b64encode(hashlib.sha512(environment.read_bytes()).digest()).decode()
+
+
+def operation_body(marker, wait):
+    """An operation that records `marker` in the project through the real signed writes, then never completes: `wait` is
+    the JavaScript that keeps it running."""
+    return (b""" = async (_argv,context) => {
+            const call=(name,...args) => context.bridge.cppFunction('webfront.developer.'+name)(...args);
+            const id=await call('begin','""" + marker + b"""',false);
+            await call('write',id,'output',0,new Uint8Array([1]));
+            await call('commit',id);
+            """ + wait + b"""
+        };""")
+
+
 def watchdog(args):
     """Exercise native revocation with a real blocked renderer, without compiling Jasmine first.
 
@@ -262,40 +323,28 @@ def watchdog(args):
         root = pathlib.Path(temporary)
         project = root / "project"
         shutil.copytree(args.fixture, project)
-        environment = root / "watchdog-environment.tgz"
-        blocked = b""" = async (_argv,context) => {
-            const call=(name,...args) => context.bridge.cppFunction('webfront.developer.'+name)(...args);
-            const id=await call('begin','renderer.started',false);
-            await call('write',id,'output',0,new Uint8Array([1]));
-            await call('commit',id);
-            while(true) {}
-        };"""
-        replaced = False
-        with tarfile.open(args.environment, "r:gz") as archive, tarfile.open(environment, "w:gz", compresslevel=1) as output:
-            for member in archive.getmembers():
-                data = archive.extractfile(member).read() if member.isfile() else None
-                if member.name == "package/runtime.mjs":
-                    # Locate the named export, rather than hard-coding a minifier's local identifier.
-                    exports = re.findall(rb"([A-Za-z_$][A-Za-z0-9_$]*) as runNonInteractive(?=[,}])", data)
-                    assert len(exports) == 1, "The watchdog fixture needs the real runNonInteractive export"
-                    data += b"\n" + exports[0] + blocked
-                    connect = re.findall(rb"([A-Za-z_$][A-Za-z0-9_$]*) as connectAutomation(?=[,}])", data)
-                    assert len(connect) == 1
-                    # A bridge RangeError (a message past the bridge's maximum, lowered for this call) consumes a JS
-                    # sequence without reaching native code.
-                    data += (b"\nconst beforeGap=" + connect[0] + b";" + connect[0] +
-                             b"=context=>{const limit=context.bridge.maxMessageBytes;context.bridge.maxMessageBytes=70000;"
-                             b"void context.call('poll','x'.repeat(70000)).then(()=>window.close(),"
-                             b"()=>{context.bridge.maxMessageBytes=limit;beforeGap(context);});};")
-                    # Only this startup test needs a delay longer than the operation's two-second deadline.
-                    data = b"await new Promise(resolve => setTimeout(resolve,3000));\n" + data
-                    member.size = len(data)
-                    replaced = True
-                output.addfile(member, io.BytesIO(data) if data is not None else None)
-        assert replaced
-        integrity = "sha512-" + base64.b64encode(hashlib.sha512(environment.read_bytes()).digest()).decode()
         directory = root / "forced-window"
-        options = ["--directory", str(directory), "--grants", "build", "--timeout", "2", "--startup-timeout", "30"]
+        # The startup deadline leaves a cold browser profile time to load the page (#720); no case here expects it to expire.
+        options = ["--directory", str(directory), "--grants", "build", "--timeout", "2", "--startup-timeout", "90"]
+        # An operation that never completes in a renderer that stays responsive: the deadline revokes the session, the
+        # page runs the request to close, show() returns and the host reports the deadline with 71, before any grace (#709).
+        environment, integrity = operation_archive(args, root, "waiting",
+                                                   operation_body(b"renderer.waiting", b"await new Promise(() => {});"), False)
+        with (pathlib.Path(args.work) / "watchdog-waiting.log").open("w") as log:
+            host = Host(args, project, root, "waiting", log, options, str(environment), integrity)
+            try:
+                record = host.record()
+                client = host.client()
+                client.initialize()
+                client.start("build")
+                status = host.wait(timeout=30)
+                assert status == 71, f"exit {status}\n{host.logs()}"
+                assert "Automation operation-deadline: Native operation deadline exceeded" in host.full_log(), host.logs()
+            finally:
+                host.close()
+        assert (project / "renderer.waiting").is_file(), "The deadline expired before the operation started"
+        check_withdrawn(record, client.url.port, host.sessions)
+        environment, integrity = operation_archive(args, root, "blocked", operation_body(b"renderer.started", b"while(true) {}"), True)
         with (pathlib.Path(args.work) / "watchdog.log").open("w") as log:
             host = Host(args, project, root, "blocked", log, options, str(environment), integrity)
             try:
@@ -329,7 +378,7 @@ def watchdog(args):
         with (pathlib.Path(args.work) / "watchdog-failed.log").open("w", encoding="utf-8") as log:
             host = Host(args, project, root, "failed", log, options, str(failed_environment), failed_integrity)
             try:
-                assert host.wait(timeout=45) == 70, host.logs()
+                assert host.wait(timeout=120) == 70, host.logs()
             finally:
                 host.close()
             assert "Automation startup: B" + "é" * 511 + "\n" in host.logs(), host.logs()
@@ -396,6 +445,13 @@ def consumer(args):
                 for operation in ("test", "init", "install", "embed"):
                     client.tool("start", {"session": client.session, "operation": operation}, error=True)
                 client.tool("start", {"session": second.mcp.session, "operation": "check"}, error=True)
+                # Without the state grant, a read of the application's state is an unknown tool, and its refusal is audited.
+                client.counter += 1
+                status, _, body = client.post(json.dumps({"jsonrpc": "2.0", "id": client.counter, "method": "tools/call", "params": {
+                    "name": "webfront.state.watches", "arguments": {"session": client.session}}}).encode())
+                assert status == 200 and json.loads(body)["error"]["message"] == "Unknown tool", (status, body)
+                assert any(entry["operation"] == "webfront.state.watches" and entry["decision"] == "denied"
+                           for entry in client.tool("session")["audit"]), client.tool("session")
                 # Only the allow-listed callback can be called, and the page can never reach webfront.* ones.
                 for callback in ("consumer.secret", "webfront.developer.read", "consumer.render.extra"):
                     client.tool("start", {"session": client.session, "operation": "call", "arguments": {"callback": callback}}, error=True)
@@ -533,10 +589,10 @@ def session(args):
         setup.mkdir()
         with (root / "setup.log").open("w") as log:
             host = Host(args, setup, root, "setup", log,
-                        ["--grants", "init,create,install,restore,embed", "--timeout", "60", "--startup-timeout", "60"])
+                        ["--grants", "init,create,install,restore,embed,packages,state", "--timeout", "60", "--startup-timeout", "90"])
             try:
                 client = host.client(timeout=60)
-                client.initialize()
+                client.initialize(tools=14)  # the four tools of the session and the ten reads of the state
                 missing = client.run("create", {"starter": "nonexistent"}, state="failed")
                 assert "Unknown pinned starter" in missing["output"], missing
                 client.run("create", {"starter": "life", "directory": "ui"})
@@ -552,6 +608,33 @@ def session(args):
                 client.run("embed", {"entry": "ui/main.tsx", "output": "generated/LifeUI.hpp"})
                 header = setup / "generated/LifeUI.hpp"
                 assert header.is_file() and b"class LifeUI" in header.read_bytes(), "embed did not write the provider"
+                # The locked packages, read from the lock by the environment (ADR-027, section 10).
+                listed = client.run("list")["output"]
+                assert "react@19.3.1" in listed and "scheduler@" in listed, listed
+                assert "react-dom@19.3.1" in client.run("why", {"package": "scheduler"})["output"]
+                assert "react@19.3.1" in client.run("info", {"package": "react"})["output"]
+                client.run("why", {"package": "not-installed"}, state="failed")
+                # The state of the running application, read natively from the listener's thread while the server runs.
+                state = {"session": client.session}
+                watches = client.tool("state.watches", state)["watches"]
+                assert [watch["name"] for watch in watches] == ["host.stages"], watches
+                assert watches[0]["writable"] is False and "AutomationHost.cpp" in watches[0]["location"], watches
+                watch = {**state, "watch": watches[0]["id"]}
+                first = client.tool("state.children", watch)
+                assert first["resynchronize"] is True and first["nodes"] == [], first
+                page = client.tool("state.children", {**watch, "revision": first["revision"]})
+                assert [node["value"] for node in page["nodes"][1:]] == ["configured", "bootstrapped"], page
+                assert page["nodes"][0]["path"] == "" and page["nodes"][0]["children"] == 2 and page["next"] == 0, page
+                changes = client.tool("state.changes", {**watch, "revision": page["revision"]})
+                assert changes["nodes"] == [] and changes["resynchronize"] is False, changes
+                functions = client.tool("state.functions", state)["functions"]
+                assert any(row["name"] == "webfront.developer.read" for row in functions), functions
+                assert not any(row["name"].startswith("webfront.inspector.") for row in functions), functions
+                browsers = client.tool("state.browsers", state)
+                assert any(row["started"] and not row["closed"] for row in browsers["browsers"]) and browsers["tasks"] > 0, browsers
+                assert client.tool("state.limits", state)["maxNodes"] == 10000
+                assert client.tool("state.children", {**state, "watch": 999}, error=True)["code"] == "webfront.inspector.unknown"
+                assert client.tool("state.watches", {"session": "another"}, error=True)["code"] == "wrong_session"
                 client.close()
                 host.stop()
                 assert host.wait(timeout=30) == 0, host.logs()
@@ -569,6 +652,13 @@ def port_conflict_after_failure(process, timeout=1):
         return process.wait(timeout=timeout) == 73
     except subprocess.TimeoutExpired:
         return False
+
+
+def launch_failure(name, run, port, failure, status, log):
+    """The report of a failed launch of the stable scenario: which launch, on which port, why, how the host ended and
+    the hosts' log."""
+    return (f"{name}: launch {run + 1} of 2 on the fixed MCP port {port} failed: {type(failure).__name__}: {failure}\n"
+            f"host exit status: {status}\n--- stable.log ---\n{log}")
 
 
 def stable(args):
@@ -619,6 +709,16 @@ def stable(args):
                         client.close()
                         host.stop()
                         assert host.wait() == 0, host.logs()
+                    except Exception as failure:
+                        # Say which launch failed, with the whole log of the hosts (the failing one last), once the host
+                        # has written its last lines: a host whose session closed exits by itself.
+                        try:
+                            status = host.process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            status = "still running, killed"
+                            host.process.kill()
+                            host.process.wait()
+                        raise AssertionError(launch_failure(host.name, run, port, failure, status, host.full_log())) from failure
                     finally:
                         host.close()
                 else:

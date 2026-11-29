@@ -3,7 +3,7 @@
 // Created: 2026-10-24
 //
 // WebFront — tests/unit
-// Role: The options and usage errors of the non-interactive wf driver.
+// Role: The options, usage errors and time-limit diagnostics of the non-interactive wf driver.
 // Thread: worker-safe | Alloc: heap-init
 // LLM: pins test/driver/WfDriver.hpp parsing
 
@@ -120,8 +120,24 @@ const Scenario driverWebView2{
         const auto second = testdriver::DriverWebView2Options::get("second-session");
         require(first.userDataFolder == std::filesystem::path("first-session"));
         require(second.userDataFolder != first.userDataFolder);
-        require(testdriver::DriverWebView2Options::get(nullptr).userDataFolder.empty());
+        require(testdriver::DriverWebView2Options::get(static_cast<const char*>(nullptr)).userDataFolder.empty());
         require(testdriver::DriverWebView2Options::get("").userDataFolder.empty());
+        // #720: the automation client's profiles live under a directory whose name holds characters outside the ANSI
+        // code page on Windows; the profile read from the environment keeps them.
+        const std::filesystem::path unicode{u8"wf-profile- &%!^ \u96ea /webview2"};
+#ifdef _WIN32
+        require(_wputenv_s(L"WEBFRONT_TEST_WEBVIEW2_PROFILE", unicode.c_str()) == 0);
+#else
+        require(::setenv("WEBFRONT_TEST_WEBVIEW2_PROFILE", unicode.c_str(), 1) == 0);
+#endif
+        const auto read = testdriver::DriverWebView2Options::get().userDataFolder;
+#ifdef _WIN32
+        (void)_wputenv_s(L"WEBFRONT_TEST_WEBVIEW2_PROFILE", L"");
+#else
+        (void)::unsetenv("WEBFRONT_TEST_WEBVIEW2_PROFILE");
+#endif
+        require(read == unicode);
+        require(testdriver::DriverWebView2Options::get(L"profile").userDataFolder == std::filesystem::path(L"profile"));
     }};
 
 const Scenario singleCommand{"A single-command watchdog has a separate budget after bootstrap", [] {
@@ -177,3 +193,44 @@ const Scenario driverWatchdog{"The driver watchdog keeps a native command limit 
                                   cancelled.request_stop();
                                   require(!deadline.expired(cancelled.get_token()));
                               }};
+
+const Scenario driverStage{"The driver's time limit names the stage that wf test reached", [] {
+                               using webfront::testdriver::Outcome;
+                               const auto failureOf = [](const Outcome& outcome) {
+                                   std::string text;
+                                   outcome.inspect([&](bool, int, bool, const std::string&, const std::string& failure) {
+                                       text = failure;
+                                   });
+                                   return text;
+                               };
+                               given("a command that reported no stage", [&] {
+                                   Outcome outcome;
+                                   outcome.timedOut();
+                                   requireEqual(failureOf(outcome), std::string{"The time limit of the driver elapsed"});
+                               });
+                               given("a wf test run in a spec when the limit elapses", [&] {
+                                   Outcome outcome;
+                                   outcome.stage("stage: between specs, 2 specs done, in suite arithmetic");
+                                   outcome.stage("stage: specs running, 2 specs done, in arithmetic hangs");
+                                   outcome.timedOut();
+                                   then("the failure names the last stage", [&] {
+                                       requireEqual(failureOf(outcome),
+                                                    std::string{"The time limit of the driver elapsed (wf test stage: specs running, 2 specs "
+                                                                "done, in arithmetic hangs)"});
+                                   });
+                                   then("a stage arriving after the outcome changes nothing", [&] {
+                                       outcome.stage("stage: between specs, 3 specs done");
+                                       outcome.timedOut();
+                                       requireEqual(failureOf(outcome),
+                                                    std::string{"The time limit of the driver elapsed (wf test stage: specs running, 2 specs "
+                                                                "done, in arithmetic hangs)"});
+                                   });
+                               });
+                               given("a command that reported its result first", [&] {
+                                   Outcome outcome;
+                                   outcome.stage("stage: specs running, 0 specs done, in arithmetic adds");
+                                   outcome.result(0, "{}");
+                                   outcome.timedOut();
+                                   requireEqual(failureOf(outcome), std::string{});
+                               });
+                           }};

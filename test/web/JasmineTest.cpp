@@ -168,10 +168,12 @@ public:
         });
         registerBitsetCallbacks();
         registerListCallbacks();
+        registerWatchCallbacks();
         lifeReactSubscription = demo::installLifeReact(app);
         registerHostLoop(app);
         registerMediaRoute(app);
         registerReadRoute(app);
+        registerSpaces(app);
         streamRoute = app.addRoute("/webfront/services/test-stream/", [](const http::RouteRequest& request) {
             if (request.query.find("fail=1") != std::string_view::npos)
                 throw std::runtime_error("route failure requested by the spec");
@@ -190,6 +192,25 @@ public:
                 return count;
             };
             return reply;
+        });
+    }
+
+    /// The spaces of spaces-specs.mjs (#671): a page loaded under /s/<name>/ reaches the function of its own space only, and
+    /// reads the path its bridge connected from (#672).
+    void registerSpaces(TestWF& app) {
+        app.spaces("/s/", [this, &app](std::string_view segment) -> std::optional<http::RouteReply> {
+            if (segment != "alpha" && segment != "beta")
+                return http::textReply(http::Response::notFound, "Unknown session\n");
+            auto space = std::make_unique<TestWF::Space>(app, "/s/", segment);
+            space->cppFunction("spaceName", [name = std::string(segment)] {
+                return name;
+            });
+            // The path of the page's bridge within its space (#672): "/sub/" for a page of /s/alpha/sub/.
+            space->cppFunction("bridgePath", [](TestWF::UI ui) {
+                return ui.path();
+            });
+            spaces.emplace(segment, std::move(space));
+            return std::nullopt;
         });
     }
 
@@ -222,14 +243,23 @@ public:
 
 private:
     TestWF*                           webFront{};
+    atomic<bool>                      echoHeld{false};  // heldEcho answers once releaseHeldEcho cleared it
     optional<RejectedWebSocketServer> rejectedWebSocket;
     optional<TaskHandle>              cancelledTask;
     TestState                         state;
+    // The spaces of spaces-specs.mjs, created by the resolver on the server context; destroyed after the application.
+    std::map<std::string, std::unique_ptr<TestWF::Space>, std::less<>> spaces;
     // Accessed only by callbacks on the server context. finish() runs after WfDriver joins app.shutdown().
     std::map<std::uint32_t, std::string> domRejections;
     std::array<std::uint32_t, 6>         domEventCounts{};
     std::map<WebLinkId, dom::Node>       documentTexts, documentInputs;
     std::map<WebLinkId, TaskHandle>      documentReads;
+    // What inspector-specs.mjs watches (#682). The handles are declared last: destroyed before what their sources read.
+    struct WatchedFixture {
+        vector<string> rows;
+        string         text;
+        inspect::Watch rowsWatch, textWatch;
+    } watched;
     // The forms of #383 built for each browser, with the object their events write.
     struct FormsFixture {
         std::shared_ptr<forms_fixture::Settings>  object;
@@ -422,6 +452,12 @@ private:
 
     using Record = tuple<string, double, bool, vector<uint8_t>>;
 
+    /// Answers once `holding` is false; after thirty seconds at most, so that a failed spec does not keep the call for ever.
+    static ResultTask<string> heldEcho(TestWF* app, string value, atomic<bool>* holding) {
+        for (int waits = 0; waits < 3000 && holding->load(); ++waits)
+            co_await app->resumeAfter(chrono::milliseconds(10));
+        co_return "held:" + value;
+    }
     static ResultTask<string> deferredEcho(TestWF* app, string value, int delayMs) {
         co_await app->resumeAfter(chrono::milliseconds(delayMs));
         co_return "deferred:" + value;
@@ -433,12 +469,51 @@ private:
         co_return reason;
     }
 
+    /// The watches that inspector-specs.mjs reads (#682). They are declared by a call of the specs, once bootstrap has
+    /// enabled the inspectors; their objects are touched by the server thread only, as the callbacks are.
+    void registerWatchCallbacks() {
+        webFront->cppFunction("watchFixture.declare", [this] {
+            watched.rows.clear();
+            for (int index = 0; index < 500; ++index)
+                watched.rows.push_back("row " + to_string(index));
+            watched.text.clear();
+            while (watched.text.size() < 100'000)
+                watched.text += "h\xC3\xA9llo \xE2\x82\xAC ";  // characters of 1, 2 and 3 bytes
+            watched.rowsWatch = webFront->watch("suite.rows", [this](inspect::Visit<vector<string>> visit) {
+                visit(watched.rows);
+            });
+            watched.textWatch = webFront->watch("suite.text", [this](inspect::Visit<const string> visit) {
+                visit(watched.text);
+            });
+            return tuple{static_cast<double>(watched.rowsWatch.id()), static_cast<double>(watched.textWatch.id())};
+        });
+        webFront->cppFunction("watchFixture.changeAll", [this](const string& prefix) {
+            for (size_t index = 0; index < watched.rows.size(); ++index)
+                watched.rows[index] = prefix + ' ' + to_string(index);
+        });
+        webFront->cppFunction("watchFixture.row", [this](double index) {
+            return watched.rows.at(static_cast<size_t>(index));
+        });
+        webFront->cppFunction("watchFixture.remove", [this] {
+            watched.rowsWatch.reset();
+            watched.textWatch.reset();
+        });
+    }
+
     void registerListCallbacks() {
         webFront->cppFunction("deepEcho", [](const vector<Nested<32>::type>& value) {
             return value;
         });
         webFront->cppFunction("deferredEcho", [this](string value, int delayMs) {
             return deferredEcho(webFront, std::move(value), delayMs);
+        });
+        // A call that stays pending until the spec releases it: the state of the bridge shows it meanwhile (#684).
+        webFront->cppFunction("heldEcho", [this](string value) {
+            echoHeld = true;
+            return heldEcho(webFront, std::move(value), &echoHeld);
+        });
+        webFront->cppFunction("releaseHeldEcho", [this] {
+            echoHeld = false;
         });
         webFront->cppFunction("deferredFailure", [this]() {
             return deferredFailure(webFront, "rejected after a delay");
@@ -843,6 +918,11 @@ private:
         webFront->cppFunction("callBackCaller", [](TestWF::UI caller, const string& token) {
             caller.jsFunction("webfrontTests.receiveFromCaller")(token);
             return "cpp-result:" + token;
+        });
+        // Calls a JavaScript function of the page that asks: the state of the bridge tells it (#684).
+        webFront->cppFunction("callBridgeStateSpecs", [](TestWF::UI caller, const string& token) {
+            caller.jsFunction("bridgeStateSpecs.called")(token);
+            return "called:" + token;
         });
         webFront->cppFunction("browserReady", [this](TestWF::UI ui) {
             // Raw origin probes create extra sessions; bind calls to the document reporting ready.

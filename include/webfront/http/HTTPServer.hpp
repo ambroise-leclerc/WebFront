@@ -42,6 +42,7 @@
 #include <optional>
 #include <ranges>
 #include <regex>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -265,6 +266,7 @@ struct Response : Headers {
         ok                    = 200,
         accepted              = 202,
         partialContent        = 206,
+        movedPermanently      = 301,
         badRequest            = 400,
         unauthorized          = 401,
         forbidden             = 403,
@@ -323,12 +325,13 @@ private:
     mutable std::string httpStatus;
 
     [[nodiscard]] static std::string toString(StatusCode code) {
-        static constexpr std::array<std::pair<StatusCode, std::string_view>, 18> names{
+        static constexpr std::array<std::pair<StatusCode, std::string_view>, 19> names{
             {{continue_, "Continue"},
              {switchingProtocols, "Switching Protocols"},
              {ok, "OK"},
              {accepted, "Accepted"},
              {partialContent, "Partial Content"},
+             {movedPermanently, "Moved Permanently"},
              {badRequest, "Bad Request"},
              {unauthorized, "Unauthorized"},
              {forbidden, "Forbidden"},
@@ -486,10 +489,8 @@ public:
         return {};
     }
 
-private:
-    std::shared_ptr<State> state = std::make_shared<State>();
-
-    static bool validPrefix(std::string_view prefix) {
+    /// True for an absolute path ending with '/', other than "/", without "..", "//", "/./", control or reserved characters.
+    [[nodiscard]] static bool validPrefix(std::string_view prefix) {
         if (prefix.size() < 2 || !prefix.starts_with('/') || !prefix.ends_with('/'))
             return false;
         if (prefix.find("..") != std::string_view::npos || prefix.find("//") != std::string_view::npos || prefix.find("/./") != std::string_view::npos)
@@ -498,7 +499,50 @@ private:
             return static_cast<unsigned char>(c) <= 32 || c == 127 || c == '?' || c == '#' || c == '%' || c == '\\';
         });
     }
+
+private:
+    std::shared_ptr<State> state = std::make_shared<State>();
 };
+
+/// What the resolver of a mount answers for a segment (see Server::mount).
+struct MountAnswer {
+    /// The routes of the space that the segment names, consulted before the server's own; null when it has none.
+    std::shared_ptr<const RouteTable> routes{};
+    /// Set, the request is answered with this reply, and nothing of the space is served (unknown space, full server...).
+    std::optional<RouteReply> refusal{};
+    /// What the resolver resolved, handed unchanged to the upgrade handler of a WebSocket of this request (UpgradeSpace):
+    /// the connection then joins that very space, not whichever has the segment once the upgrade completes.
+    std::shared_ptr<void> target{};
+};
+
+/// Where a connection upgraded to a WebSocket belongs: the space its mount resolved for the upgrade request (empty outside
+/// the mounts) and the path of the request, which WebFront.js makes the directory of its page.
+struct UpgradeSpace {
+    std::string           path;    ///< The path of the mount and segment, "/s/abc/"; empty outside the mounts.
+    std::shared_ptr<void> target;  ///< MountAnswer::target.
+    /// The path of the upgrade request, within the space under a mount: decoded and normalized as a file request reads it
+    /// (empty and "." segments dropped, a trailing slash kept), without the query. "/a/b/" for `ws://host/a/b/`, "/sub/"
+    /// for `ws://host/s/abc/sub/` under the mount "/s/".
+    std::string requestPath;
+};
+
+/// Called on the server context with the decoded segment that follows the prefix of a mount: `/s/abc/x` gives "abc".
+using MountResolver = std::function<MountAnswer(std::string_view segment)>;
+
+/// A reply with a short text body, for a refusal for instance.
+[[nodiscard]] inline RouteReply textReply(Response::StatusCode status, std::string text, std::string contentType = "text/plain; charset=utf-8") {
+    RouteReply reply;
+    reply.status = status;
+    reply.headers.emplace_back("Content-Type", std::move(contentType));
+    reply.contentLength = text.size();
+    reply.body          = [text = std::move(text), sent = std::size_t{0}](std::span<char> out) mutable {
+        const auto count = std::min(out.size(), text.size() - sent);
+        std::copy_n(text.data() + sent, count, out.data());
+        sent += count;
+        return count;
+    };
+    return reply;
+}
 
 namespace routing {
 
@@ -531,6 +575,129 @@ inline bool mentionsServices(std::string_view target) {
     }
     return true;  // still encoded after three layers: nothing is worth showing
 }
+
+/// The prefixes followed by a secret segment (Server::addSecretPrefix): a capability such as a session's identifier in
+/// "/s/<id>/index.html". What the logs show of a path covered by one of them has that segment masked: "/s/*/index.html".
+/// Thread-safe; prefixes are only added.
+class SecretPrefixes {
+public:
+    /// @param prefix absolute path ending with '/' (RouteTable::validPrefix is the caller's check).
+    void add(std::string_view prefix) {
+        auto             segments = segmentsOf(prefix);
+        std::scoped_lock lock{mutex};
+        if (std::ranges::find(prefixes, segments) == prefixes.end())
+            prefixes.push_back(std::move(segments));
+    }
+
+    /// The path (its query cut) as the logs may show it when a secret prefix covers it, otherwise nothing. The path is
+    /// judged as the server and the file providers would read it: percent-decoded (up to three times), with backslashes
+    /// as separators, empty or "." segments dropped, in any letter case; the segment that follows each covering prefix is
+    /// replaced by '*', in every layer of encoding at once. A path still encoded after three layers is masked whole ("/*").
+    /// @param mount the prefix of the mount the target is under, if any: its segment is masked too, and the secret prefixes
+    ///        also cover the target as the space reads it, from its own root.
+    [[nodiscard]] std::optional<std::string> masked(std::string_view target, std::string_view mount = {}) const {
+        std::vector<std::vector<std::string>> secret;
+        {
+            std::scoped_lock lock{mutex};
+            if (prefixes.empty() && mount.empty())
+                return {};  // an application without secret prefixes pays nothing more per request
+            secret = prefixes;
+        }
+        if (!mount.empty()) {
+            const auto space = segmentsOf(mount);
+            for (std::size_t index = 0, count = secret.size(); index < count; ++index) {
+                auto within = space;
+                within.emplace_back();  // the segment of the space, whatever it is
+                within.insert(within.end(), secret[index].begin(), secret[index].end());
+                secret.push_back(std::move(within));
+            }
+            secret.push_back(space);
+        }
+        // An empty segment of a prefix stands for any segment (never one of a path, where empty segments are dropped).
+        const auto sameText = [](std::string_view a, std::string_view b) {
+            return a.empty() || std::ranges::equal(a, b, [](char x, char y) {
+                       return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+                   });
+        };
+        const auto split = [](std::string_view text) {
+            std::vector<std::string_view> segments;
+            for (std::size_t from = 0; from <= text.size();) {
+                const auto end     = std::min(text.find_first_of("/\\", from), text.size());
+                const auto segment = text.substr(from, end - from);
+                if (!segment.empty() && segment != ".")
+                    segments.push_back(segment);
+                from = end + 1;
+            }
+            return segments;
+        };
+        // Every layer of encoding is read before anything is shown: a separator decoded in a later layer can put a secret
+        // after another prefix ("/s/abc/files%2Ftoken" under "/s/" and "/s/abc/files/").
+        std::vector<std::string> layers{std::string(target.substr(0, target.find('?')))};
+        for (;;) {
+            auto decoded = uri::decode(layers.back(), false);
+            if (decoded == layers.back())
+                break;
+            if (layers.size() == 3)
+                return std::string("/*");  // still encoded after three layers: nothing is worth showing
+            layers.push_back(std::move(decoded));
+        }
+        // The last layer is shown. A segment hidden in an earlier layer hides what it decodes to, so that no layer reveals
+        // what another one masks ("/s/a%2Fb/" shows neither "a" nor "b").
+        const auto&           shownText = layers.back();
+        const auto            segments  = split(shownText);
+        std::vector<bool>     hidden(segments.size(), false);
+        std::set<std::string> hiddenText;
+        bool                  covered = false;
+        for (const auto& layer : layers) {
+            const auto pieces = split(layer);
+            const bool last   = &layer == &layers.back();
+            for (const auto& prefix : secret) {
+                if (pieces.size() <= prefix.size() || !std::ranges::equal(prefix, std::span(pieces).first(prefix.size()), sameText))
+                    continue;
+                covered = true;
+                if (last) {
+                    hidden[prefix.size()] = true;
+                    continue;
+                }
+                std::string secretText(pieces[prefix.size()]);
+                for (auto decoded = uri::decode(secretText, false); decoded != secretText; decoded = uri::decode(secretText, false))
+                    secretText = std::move(decoded);
+                for (const auto piece : split(secretText))
+                    hiddenText.emplace(piece);
+            }
+        }
+        if (!covered)
+            return {};
+        std::string shown;
+        for (std::size_t index = 0; index < segments.size(); ++index)
+            shown += "/" + (hidden[index] || hiddenText.contains(std::string(segments[index])) ? std::string("*") : std::string(segments[index]));
+        if (shownText.ends_with('/') || shownText.ends_with('\\'))
+            shown += '/';
+        return shown;
+    }
+
+    /// The path as the logs show it: masked when a secret prefix covers it, otherwise as it is, its query cut (it may quote a URL).
+    [[nodiscard]] std::string logged(std::string_view target, std::string_view mount = {}) const {
+        if (auto shown = masked(target, mount))
+            return std::move(*shown);
+        return std::string(target.substr(0, target.find('?')));
+    }
+
+private:
+    static std::vector<std::string> segmentsOf(std::string_view prefix) {
+        std::vector<std::string> segments;
+        for (std::size_t from = 1; from < prefix.size();) {
+            const auto end = std::min(prefix.find('/', from), prefix.size());
+            if (end > from)
+                segments.emplace_back(prefix.substr(from, end - from));
+            from = end + 1;
+        }
+        return segments;
+    }
+
+    mutable std::mutex                    mutex;
+    std::vector<std::vector<std::string>> prefixes;  // the segments of each prefix
+};
 
 /// What contentLength returns for a length that is not a decimal number, or for several different lengths.
 inline constexpr std::uint64_t malformedLength = std::numeric_limits<std::uint64_t>::max();
@@ -644,6 +811,35 @@ inline std::optional<std::pair<std::string, std::string>> splitTarget(const std:
     return std::pair{collapseSegments(decoded), mark == std::string::npos ? std::string{} : uri.substr(mark + 1)};
 }
 
+/// The rule of a segment that names something under a mount (an application space): not empty, not ".", without "..",
+/// '/', '\\' or a control character. A path whose decoded segment breaks it is never served (splitTarget refuses "..").
+[[nodiscard]] inline bool validSegment(std::string_view segment) {
+    if (segment.empty() || segment == "." || segment.find("..") != std::string_view::npos)
+        return false;
+    return std::none_of(segment.begin(), segment.end(), [](char c) {
+        return c == '/' || c == '\\' || static_cast<unsigned char>(c) < 32 || c == 127;
+    });
+}
+
+/// The segments of a path as it came, each percent-decoded on its own, without the empty and "." ones (as collapseSegments
+/// drops them) unless `keepAll`: "/s/a%2Fb/./c" gives "s", "a/b" and "c", where decoding the whole path first would give
+/// four segments; with `keepAll`, "", "s", "a/b", "." and "c".
+inline std::vector<std::string> decodedSegments(std::string_view raw, bool keepAll = false) {
+    std::vector<std::string> segments;
+    for (std::size_t start = 0; start <= raw.size();) {
+#ifdef _WIN32
+        const auto end = std::min(raw.find_first_of("/\\", start), raw.size());  // a separator for the providers there
+#else
+        const auto end = std::min(raw.find('/', start), raw.size());
+#endif
+        auto decoded = uri::decode(raw.substr(start, end - start), false);
+        if (keepAll || (!decoded.empty() && decoded != "."))
+            segments.push_back(std::move(decoded));
+        start = end + 1;
+    }
+    return segments;
+}
+
 /// Refuses what could split a response or contradict the framing the server owns.
 inline void validateReply(const RouteReply& reply) {
     const auto isToken = [](std::string_view name) {
@@ -744,6 +940,16 @@ public:
     RequestHandler& operator=(const RequestHandler&) = default;
     RequestHandler& operator=(RequestHandler&&)      = default;
 
+    /// The secret prefixes of the server (Server::addSecretPrefix): a path they cover is never written to the debug logs.
+    void keepSecret(std::shared_ptr<const routing::SecretPrefixes> prefixes) {
+        secrets = std::move(prefixes);
+    }
+
+    /// The content policy the handler checks upgrades with; the server also takes its deployment headers from it.
+    [[nodiscard]] const detail::BoundContentPolicy& policy() const noexcept {
+        return contentPolicy;
+    }
+
     /** @brief Per-handler gzip cache counters and retained storage; read on the server context. */
     [[nodiscard]] gzip::ValidatedCache::Statistics fallbackCacheStatistics() const {
         return fallbackCache.statistics();
@@ -767,8 +973,9 @@ public:
     Response handleRequest(Request request) {
         return prepare(std::move(request), false).response;
     }
-    Prepared prepareRequest(Request request) {
-        return prepare(std::move(request), true);
+    /// `quiet`: the path is not written to the debug logs (a secret the server recognized beyond this handler's view).
+    Prepared prepareRequest(Request request, bool quiet = false) {
+        return prepare(std::move(request), true, quiet);
     }
 
     template <typename Lease>
@@ -784,8 +991,8 @@ public:
     }
 
 private:
-    Prepared prepare(Request request, bool asynchronous) {
-        auto requestPath = filePath(request.uri);
+    Prepared prepare(Request request, bool asynchronous, bool quiet = false) {
+        auto requestPath = filePath(request.uri, quiet);
         if (!requestPath)
             return {Response::getStatusResponse(Response::badRequest)};
         switch (request.method) {
@@ -807,7 +1014,10 @@ private:
             return result;
         }
         response.statusCode = result.partial ? Response::partialContent : Response::ok;
-        response.headers.emplace_back("Content-Type", MimeType(requestPath->extension().string()).toString());
+        const auto type     = MimeType(requestPath->extension().string());
+        response.headers.emplace_back("Content-Type", type.toString());
+        if (type.type == MimeType::html && !contentPolicy.options().htmlCacheControl.empty())
+            response.headers.emplace_back("Cache-Control", contentPolicy.options().htmlCacheControl);
         if (!result.needsDecode) {
             if (!response.getHeaderValue("Content-Length"))
                 response.headers.emplace_back("Content-Length", std::to_string(response.content.size()));
@@ -821,11 +1031,12 @@ private:
     }
 
     // The file a request URI names, or nothing when the URI is not a safe absolute path.
-    static std::optional<std::filesystem::path> filePath(const std::string& uri) {
-        // The query is not part of the file name; it is cut before decoding, so "%3F" stays in the name.
+    std::optional<std::filesystem::path> filePath(const std::string& uri, bool quiet = false) const {
+        // The query is not part of the file name; it is cut before decoding, so "%3F" stays in the name. A '+' of a URL path
+        // is literal, as for the routes, the spaces and the path of a WebSocket upgrade (UI::path): "/a+b/" is "a+b/".
         const auto rawPath    = std::string_view(uri).substr(0, uri.find('?'));
-        auto       requestUri = uri::decode(rawPath);
-        const bool secret     = routing::mentionsServices(uri) || routing::mentionsServices(requestUri);
+        auto       requestUri = uri::decode(rawPath, false);
+        const bool secret     = quiet || routing::mentionsServices(uri) || routing::mentionsServices(requestUri) || (secrets && secrets->masked(uri));
         if (!secret)
             log::debug("Request path - raw:'{}' decoded:'{}'", rawPath, requestUri);  // never the query
         if (!isSafePath(requestUri))
@@ -838,10 +1049,13 @@ private:
         return requestPath;
     }
 
+    // The rule of routing::splitTarget, which a WebSocket upgrade follows: an absolute path without ".." or a control character.
     static bool isSafePath(std::string_view path) {
-        if (!path.starts_with('/'))
+        if (!path.starts_with('/') || path.find("..") != std::string_view::npos)
             return false;
-        return path.find("..") == std::string_view::npos;
+        return std::none_of(path.begin(), path.end(), [](char c) {
+            return static_cast<unsigned char>(c) < 32 || c == 127;
+        });
     }
 
     std::optional<Response> webSocketUpgrade(const Request& request) const {
@@ -957,10 +1171,11 @@ private:
         return {};
     }
 
-    FS                         fs;
-    detail::BoundContentPolicy contentPolicy;
-    gzip::ValidatedCache       fallbackCache{maxDecodedAssetCacheSize<Policy>()};
-    std::size_t                maxEncodedAssetSize{gzip::decodeLimits<Policy>().encoded};
+    FS                                             fs;
+    detail::BoundContentPolicy                     contentPolicy;
+    gzip::ValidatedCache                           fallbackCache{maxDecodedAssetCacheSize<Policy>()};
+    std::size_t                                    maxEncodedAssetSize{gzip::decodeLimits<Policy>().encoded};
+    std::shared_ptr<const routing::SecretPrefixes> secrets;
 };
 
 template <networking::Features Net, fs::Provider FS, BuffersPolicyType Policy = DefaultBuffersPolicy, typename Decode = gzip::Decoder>
@@ -973,10 +1188,12 @@ public:
            Decode                            decode      = {},
            std::shared_ptr<tls::Credentials> credentials = {})
         : acceptor(ioContext),
-          listeningPort((configureTransport(std::move(credentials)), bind(address, port))),
+          // The policy is checked before the bind: an invalid one is reported as such, even when the port is in use.
+          listeningPort((detail::BoundContentPolicy::validate(policy), configureTransport(std::move(credentials)), bind(address, port))),
           requestHandler(docRoot,
                          detail::BoundContentPolicy{detail::applicationOrigin(address, listeningPort, networking::secureTransport<Net>), std::move(policy)}),
           decodeExecutor(gzip::decodeLimits<Policy>(), std::move(decode)) {
+        requestHandler.keepSecret(secrets);
         spawn(acceptConnections());
     }
     ~Server() noexcept {
@@ -1050,6 +1267,9 @@ public:
     networking::TaskScope& taskScope() noexcept {
         return tasks;
     }
+    [[nodiscard]] const networking::TaskScope& taskScope() const noexcept {
+        return tasks;
+    }
 
     /** @brief Starts an application coroutine on the server context and owns it through shutdown. */
     TaskHandle startTask(Task task) {
@@ -1080,9 +1300,50 @@ public:
         return routes.add(std::move(prefix), std::move(handler), std::move(options));
     }
 
-    /// Called, on the context's thread, with the socket of a connection upgraded to a WebSocket.
-    void onUpgrade(std::function<void(typename Net::Socket&&)>&& handler) {
-        upgradeHandler = std::move(handler);
+    /// Called, on the context's thread, with the socket of a connection upgraded to a WebSocket. A handler that also takes a
+    /// `const UpgradeSpace&` receives the space of the upgrade, as its mount resolved it (empty outside the mounts), and the
+    /// path of the upgrade request.
+    template <typename Handler>
+    void onUpgrade(Handler&& handler) {
+        if constexpr (std::invocable<Handler&, typename Net::Socket&&, const UpgradeSpace&>)
+            upgradeHandler = std::forward<Handler>(handler);
+        else
+            upgradeHandler = [forward = std::forward<Handler>(handler)](typename Net::Socket&& socket, const UpgradeSpace&) mutable {
+                forward(std::move(socket));
+            };
+    }
+
+    /** @brief Serves the paths under `prefix` (absolute, ending with '/', as a route prefix) as a family of spaces: a request
+     * for `prefix + segment + "/" + rest`, a WebSocket upgrade included, belongs to the space `segment`. `resolver` is
+     * called on the server context with the decoded segment of each such request; unless it refuses, the request is
+     * served as `"/" + rest` would be at the root (the space's routes, then the server's, then the file providers), and an
+     * upgrade hands its socket to the onUpgrade handler with the space's path. `prefix + segment`, without the slash that
+     * relative URLs need, is redirected to it. Prefixes of two mounts never overlap (std::invalid_argument). Thread-safe.
+     */
+    void mount(std::string prefix, MountResolver resolver) {
+        if (!resolver)
+            throw std::invalid_argument("A mount needs a resolver");
+        if (!RouteTable::validPrefix(prefix))
+            throw std::invalid_argument("Invalid mount prefix '" + prefix + "'");
+        std::scoped_lock lock{mountsMutex};
+        for (const auto& other : mounts)
+            if (other.first.starts_with(prefix) || prefix.starts_with(other.first))
+                throw std::invalid_argument("Mount prefix '" + prefix + "' collides with '" + other.first + "'");
+        mounts.emplace_back(std::move(prefix), std::make_shared<const MountResolver>(std::move(resolver)));
+    }
+
+    /** @brief Declares that the segment following `prefix` (absolute, ending with '/', as a route prefix) is a secret, a
+     * capability such as a session's identifier: the server never writes it to its logs, whatever answers the request (a
+     * file, a route, a WebSocket upgrade, a failure). It logs "/s/<id>/index.html" with a star in place of the segment,
+     * other paths as before, and never the message of an error raised while serving a covered path, which may quote it.
+     * The segment of a mount is always masked so; this covers the paths outside the mounts, the prefix of a mount, and the
+     * paths within a space as it reads them. Prefixes may overlap; a declaration lasts as long as the server. Throws std::invalid_argument for a
+     * malformed prefix. Thread-safe.
+     */
+    void addSecretPrefix(std::string_view prefix) {
+        if (!RouteTable::validPrefix(prefix))
+            throw std::invalid_argument("Invalid secret prefix '" + std::string(prefix) + "'");
+        secrets->add(prefix);
     }
 
     [[nodiscard]] auto fallbackDecodeStatistics() const {
@@ -1095,18 +1356,159 @@ public:
     }
 
 private:
-    typename Net::IoContext         ioContext;
-    typename Net::Acceptor          acceptor;
-    std::string                     listeningPort;
-    networking::TaskScope           tasks;
-    RequestHandler<Net, FS, Policy> requestHandler;
-    gzip::DecodeExecutor<Decode>    decodeExecutor;
-    RouteTable                      routes;
+    typename Net::IoContext                  ioContext;
+    typename Net::Acceptor                   acceptor;
+    std::string                              listeningPort;
+    networking::TaskScope                    tasks;
+    RequestHandler<Net, FS, Policy>          requestHandler;
+    gzip::DecodeExecutor<Decode>             decodeExecutor;
+    RouteTable                               routes;
+    std::shared_ptr<routing::SecretPrefixes> secrets = std::make_shared<routing::SecretPrefixes>();
     // Route handlers may block for as long as they like: they get their own threads, so that the files of the
     // providers (WebFront.js, pages) keep flowing for the other browsers.
-    BlockingWorker                              routeWorker{4};
-    BlockingWorker                              fileWorker{2};
-    std::function<void(typename Net::Socket&&)> upgradeHandler;
+    BlockingWorker                                                            routeWorker{4};
+    BlockingWorker                                                            fileWorker{2};
+    std::function<void(typename Net::Socket&&, const UpgradeSpace&)>          upgradeHandler;
+    mutable std::mutex                                                        mountsMutex;  // guards mounts, added from any thread
+    std::vector<std::pair<std::string, std::shared_ptr<const MountResolver>>> mounts;
+
+    /// A request under a mount: the reply that answers it instead (refusal, redirection), or what it is served as.
+    struct Mounted {
+        std::optional<RouteReply>         reply;
+        std::string                       space;   ///< The path of the mount and segment, "/s/abc/".
+        std::string                       prefix;  ///< The prefix of the mount, "/s/": the logs mask the segment that follows it.
+        std::string                       uri;     ///< The target within the space, encoded again: "/rest?query".
+        std::shared_ptr<const RouteTable> routes;
+        std::shared_ptr<void>             target;  ///< MountAnswer::target.
+    };
+
+    std::optional<Mounted> resolveMount(const Request& request) const {
+        // The segment is cut in the path as it came, each segment decoded on its own: an encoded separator ("%2F") stays
+        // inside its segment, where it names no space, instead of becoming a boundary that would select another one.
+        const auto                           raw = std::string_view(request.uri).substr(0, request.uri.find('?'));
+        std::vector<std::string>             segments;
+        std::string                          prefix;
+        std::shared_ptr<const MountResolver> resolver;
+        {
+            std::scoped_lock lock{mountsMutex};
+            if (mounts.empty())
+                return {};  // an application without mounts pays nothing more per request
+            segments = routing::decodedSegments(raw);
+            // A target at or under a prefix, read either way (whole or segment by segment), and even one that is not a safe
+            // path, belongs to the mount: nothing there falls through to the application, which would read it as its own.
+            // The prefix's name without its slash ("/s", or "/WebFront.js" for "/WebFront.js/") is not under it.
+            const auto decoded = routing::collapseSegments(uri::decode(raw, false));
+            for (const auto& [candidate, found] : mounts) {
+                const auto own = routing::decodedSegments(candidate);
+                if (decoded.starts_with(candidate) || (segments.size() > own.size() && std::equal(own.begin(), own.end(), segments.begin()))) {
+                    prefix   = candidate;
+                    resolver = found;
+                }
+            }
+        }
+        if (!resolver)
+            return {};
+        Mounted    mounted;
+        const auto notFound = [&mounted] {
+            mounted.reply = textReply(Response::notFound, "Not Found\n");
+            return mounted;
+        };
+        const auto split = routing::splitTarget(request.uri);
+        if (!split)
+            return notFound();  // not a safe path (a control character, "..")
+        const auto& query = split->second;
+        // The prefix is read as the root reads a path (its empty and "." segments dropped), but the segment is the very piece
+        // that follows it: an empty or "." one names no space, where normalizing would let the next piece take its place.
+        const auto  prefixSegments = routing::decodedSegments(prefix);
+        const auto  pieces         = routing::decodedSegments(raw, true);
+        std::size_t index = 0, matched = 0;
+        for (; index < pieces.size() && matched < prefixSegments.size(); ++index) {
+            if (pieces[index].empty() || pieces[index] == ".")
+                continue;
+            if (pieces[index] != prefixSegments[matched])
+                return notFound();  // under the prefix once decoded, but not segment by segment
+            ++matched;
+        }
+        if (matched < prefixSegments.size() || index >= pieces.size())
+            return notFound();  // the prefix alone
+        const auto& segment = pieces[index];
+        if (!routing::validSegment(segment))
+            return notFound();
+        std::vector<std::string_view> within;  // the segments after the space's, normalized as at the root
+        for (auto next = index + 1; next < pieces.size(); ++next)
+            if (!pieces[next].empty() && pieces[next] != ".")
+                within.push_back(pieces[next]);
+        const bool trailingSlash = raw.ends_with('/');
+        if (index + 1 == pieces.size()) {
+            // The relative URLs of a page resolve against its directory: "/s/abc" must become "/s/abc/".
+            if (request.isUpgradeRequest("websocket"))
+                return notFound();
+            mounted.reply = textReply(Response::movedPermanently, "");
+            mounted.reply->headers.emplace_back("Location", prefix + uri::encode(segment) + "/" + (query.empty() ? "" : "?" + query));
+            return mounted;
+        }
+        std::string rest = "/";
+        for (std::size_t part = 0; part < within.size(); ++part)
+            rest += uri::encode(within[part]) + (part + 1 < within.size() || trailingSlash ? "/" : "");
+        MountAnswer answer;
+        try {
+            answer = (*resolver)(segment);
+        } catch (const std::exception&) {
+            // The message may quote the segment, which can be a session's secret.
+            log::warn("The resolver of the mount {} failed (the error is not logged: it may quote the segment)", secrets->logged(prefix));
+            answer.refusal = textReply(Response::internalServerError, "Internal Server Error\n");
+        } catch (...) {
+            log::warn("The resolver of the mount {} failed with an exception which is not a std::exception", secrets->logged(prefix));
+            answer.refusal = textReply(Response::internalServerError, "Internal Server Error\n");
+        }
+        if (answer.refusal) {
+            mounted.reply = std::move(answer.refusal);
+            return mounted;
+        }
+        mounted.space  = prefix + segment + "/";
+        mounted.prefix = prefix;
+        mounted.uri    = rest + (query.empty() ? "" : "?" + query);
+        mounted.routes = std::move(answer.routes);
+        mounted.target = std::move(answer.target);
+        return mounted;
+    }
+
+    // The headers of the content policy (Referrer-Policy...) that a reply does not set itself; never on a WebSocket upgrade.
+    void addDeploymentHeaders(Response& response) const {
+        if (response.statusCode == Response::switchingProtocols)
+            return;
+        requestHandler.policy().forEachResponseHeader([&response](std::string_view name, std::string_view value) {
+            if (!response.getHeaderValue(name))
+                response.headers.emplace_back(name, value);
+        });
+    }
+
+    // Sends a reply the server did not get from a route (a mount's refusal or redirection), then closes the connection.
+    networking::Task sendReply(typename Net::Socket& socket, bool head, RouteReply reply) {
+        Response response;
+        try {
+            routing::validateReply(reply);
+            response.statusCode = reply.status;
+            for (auto& [name, value] : reply.headers)
+                response.headers.emplace_back(name, value);
+            if (reply.contentLength)
+                response.headers.emplace_back("Content-Length", std::to_string(*reply.contentLength));
+            else if (!reply.body)
+                response.headers.emplace_back("Content-Length", "0");
+        } catch (const std::exception&) {
+            // The message may quote a header the resolver built from the segment, a session's secret.
+            log::warn("A mount's reply is invalid (the error is not logged: it may quote the segment)");
+            response   = Response::getStatusResponse(Response::internalServerError);
+            reply.body = nullptr;
+        }
+        if (head)
+            response.content.clear();
+        addDeploymentHeaders(response);
+        co_await Net::Send(socket, response.toBuffers<Net>());
+        if (!head && reply.body)
+            co_await streamBody(routeWorker, socket, std::move(reply.body), reply.contentLength, "Mount reply", true);
+        co_await closeResponse(socket);
+    }
 
     void configureTransport(std::shared_ptr<tls::Credentials> credentials) {
         if constexpr (networking::secureTransport<Net>) {
@@ -1196,13 +1598,16 @@ private:
 
     // A request, other than a WebSocket upgrade, under a registered prefix. Every method under a prefix
     // belongs to the route (405 for those it does not serve): its URLs never fall through to the providers.
-    std::optional<RouteMatch> matchRoute(const Request& request) const {
+    // The routes of a space (`own`) come before the server's.
+    std::optional<RouteMatch> matchRoute(const Request& request, const RouteTable* own = nullptr) const {
         if (request.isUpgradeRequest("websocket"))
             return {};
         auto split = routing::splitTarget(request.uri);
         if (!split)
             return {};
-        auto route = routes.find(split->first);
+        auto route = own ? own->find(split->first) : nullptr;
+        if (!route)
+            route = routes.find(split->first);
         if (!route)
             return {};
         return RouteMatch{std::move(route), std::move(split->first), std::move(split->second)};
@@ -1252,7 +1657,14 @@ private:
     // fails the pending send and ends the response; the stop request of the server cancels the awaits.
     // `received` views the bytes that followed the headers in `buffer`, the reception buffer of serve(), which outlives this
     // call: nothing is copied unless a POST needs the rest of its body, and then only the bytes the body owns.
-    networking::Task serveRoute(typename Net::Socket& socket, Request request, RouteMatch match, std::string_view received, std::span<char> buffer) {
+    // `label` names the route in the logs, its prefix masked as the request's path is; `secret`, the errors are not logged.
+    networking::Task serveRoute(typename Net::Socket& socket,
+                                Request               request,
+                                RouteMatch            match,
+                                std::string_view      received,
+                                std::span<char>       buffer,
+                                std::string           label,
+                                bool                  secret) {
         const bool head = request.method == Request::Method::Head;
         const bool post = request.method == Request::Method::Post && match.route->postBodyLimit.has_value();
         RouteReply reply;
@@ -1335,15 +1747,15 @@ private:
                     response.headers.emplace_back("Content-Length", "0");
             }
         } catch (const std::exception& error) {
-            if (match.route->secretPath)
-                log::warn("Route {} failed (the error is not logged: it may quote a secret)", match.route->prefix);
+            if (secret)
+                log::warn("Route {} failed (the error is not logged: it may quote a secret)", label);
             else
-                log::warn("Route {} failed: {}", match.route->prefix, error.what());
+                log::warn("Route {} failed: {}", label, error.what());
             response = Response::getStatusResponse(Response::internalServerError);
             hardenError();
             reply.body = nullptr;
         } catch (...) {
-            log::warn("Route {} failed with an exception which is not a std::exception", match.route->prefix);
+            log::warn("Route {} failed with an exception which is not a std::exception", label);
             response = Response::getStatusResponse(Response::internalServerError);
             hardenError();
             reply.body = nullptr;
@@ -1351,9 +1763,10 @@ private:
         const bool streaming = !head && reply.body;  // the built-in 405 has no reply.body
         if (head)
             response.content.clear();                // an error page keeps its Content-Length; HEAD never has a body
+        addDeploymentHeaders(response);
         co_await Net::Send(socket, response.toBuffers<Net>());
         if (streaming)
-            co_await streamBody(routeWorker, socket, std::move(reply.body), reply.contentLength, match.route->prefix, match.route->secretPath);
+            co_await streamBody(routeWorker, socket, std::move(reply.body), reply.contentLength, std::move(label), secret);
         co_await closeResponse(socket);
     }
 
@@ -1397,6 +1810,7 @@ private:
         bool                                                        head           = false;
         bool                                                        servicesTarget = false;
         Response                                                    response;
+        UpgradeSpace                                                space;  // the space resolved for a request under a mount
         try {
             std::array<char, Policy::receptionBufferSize> buffer;
             std::string_view                              rest;  // received after the headers, still in `buffer`: the start of a body
@@ -1409,22 +1823,57 @@ private:
                 if (request.completed())
                     rest = std::string_view(stop, end);
             }
-            auto match = matchRoute(request);
+            std::shared_ptr<const RouteTable> spaceRoutes;
+            std::string                       mountPrefix;  // the prefix of the mount of the request, if any
+            std::string                       original;     // the target as it came, before a mount made it relative
+            if (auto mounted = resolveMount(request)) {
+                if (mounted->reply) {
+                    log::info("Received request {} under a mount: answered by its resolver ({})",
+                              request.getMethodName(),
+                              static_cast<int>(mounted->reply->status));
+                    co_await sendReply(socket, request.method == Request::Method::Head, std::move(*mounted->reply));
+                    co_return;
+                }
+                space       = UpgradeSpace{std::move(mounted->space), std::move(mounted->target), {}};
+                mountPrefix = std::move(mounted->prefix);
+                spaceRoutes = std::move(mounted->routes);
+                original    = std::exchange(request.uri, std::move(mounted->uri));
+            }
+            if (request.isUpgradeRequest("websocket")) {
+                // The upgrade is accepted where a file would be served, and refused as a file request is otherwise.
+                auto target = routing::splitTarget(request.uri);
+                if (!target)
+                    throw BadRequestException();
+                space.requestPath = std::move(target->first);
+            }
+            auto match = matchRoute(request, spaceRoutes.get());
+            // Under a mount, the logs show the whole path as it came, the mount's segment and the secret segments masked; a
+            // secret prefix covers it as the server read it and as the space reads it. The query may quote a URL: never shown.
+            const auto shown = [&](std::string_view path) {
+                return mountPrefix.empty() ? secrets->logged(path) : secrets->logged(space.path + std::string(path.substr(1)), mountPrefix);
+            };
+            const bool covered = secrets->masked(request.uri) || (!mountPrefix.empty() && secrets->masked(original));
+            // An error message may quote the path as the handler or the provider saw it, or what it captured: under a mount,
+            // the space's segment, which is always secret. Its text is then never logged.
+            const bool quietErrors = covered || !mountPrefix.empty();
             if (match && match->route->secretPath)
-                log::info("Received request {} on {}...", request.getMethodName(), match->route->prefix);  // the rest is a secret
+                log::info("Received request {} on {}...", request.getMethodName(), shown(match->route->prefix));  // the rest is a secret
             else if (routing::mentionsServices(request.uri))
                 log::info("Received request {} on a services path (not logged)", request.getMethodName());
             else
                 log::info("Received request {} on {}",
                           request.getMethodName(),
-                          std::string_view(request.uri).substr(0, request.uri.find('?')));  // the query may quote a URL
+                          mountPrefix.empty() ? secrets->logged(request.uri) : secrets->logged(original, mountPrefix));
             if (match) {
-                co_await serveRoute(socket, std::move(request), std::move(*match), rest, buffer);
+                const bool secret = match->route->secretPath || quietErrors;
+                auto       label  = shown(match->route->prefix);
+                co_await serveRoute(socket, std::move(request), std::move(*match), rest, buffer, std::move(label), secret);
                 co_return;
             }
-            head           = request.method == Request::Method::Head;
-            servicesTarget = routing::mentionsServices(request.uri);  // before the request is moved away
-            auto prepared  = requestHandler.prepareRequest(std::move(request));
+            head                 = request.method == Request::Method::Head;
+            const bool quietPath = routing::mentionsServices(request.uri) || covered;  // before the request is moved away
+            servicesTarget       = quietPath || quietErrors;
+            auto prepared        = requestHandler.prepareRequest(std::move(request), quietPath);
             if (prepared.needsDecode) {
                 lease.emplace(co_await networking::ex::continues_on(decodeExecutor.submit(std::move(prepared.response.content), prepared.limit, prepared.head),
                                                                     Net::Scheduler(socket)));
@@ -1462,6 +1911,7 @@ private:
         }
         if (head)
             response.content.clear();  // an error page keeps its Content-Length; HEAD never has a body
+        addDeploymentHeaders(response);
         co_await Net::Send(socket, response.toBuffers<Net>());
         if (streamed)
             co_await streamBody(
@@ -1481,11 +1931,12 @@ private:
                     return read;
                 },
                 streamLength,
-                "File response");
+                "File response",
+                servicesTarget);
         if (response.statusCode != Response::switchingProtocols || tasks.stopRequested())
             co_await closeResponse(socket);  // a stopped server hands nothing over: its drain would never end
         else if (upgradeHandler)
-            upgradeHandler(std::move(socket));
+            upgradeHandler(std::move(socket), space);
     }
 };
 

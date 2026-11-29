@@ -437,11 +437,13 @@ foreach(case webkitgtk-display webkitgtk-linux cef-linux cef-macos cef-windows c
             continue()
         endif()
         if(case STREQUAL "webview2-windows")
-            set(expected_count 19)  # with StartupTime-cold and -warm (#611)
+            set(expected_count 20)  # with StartupTime-cold and -warm (#611), and secondary-close (#708)
         elseif(case STREQUAL "extension")
             set(expected_count 17)  # an engine without STARTUP_TRACE has no start-up case
         elseif(case STREQUAL "cef-linux")
             set(expected_count 15)  # no host-thread case: CEF has no secondary-thread path to observe
+        elseif(case STREQUAL "wkwebview-macos")
+            set(expected_count 19)  # with secondary-close (#702)
         else()
             set(expected_count 18)
         endif()

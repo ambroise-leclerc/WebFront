@@ -43,6 +43,27 @@ add_executable(bdd_self_test BddSelfTest.cpp)
 target_link_libraries(bdd_self_test PRIVATE WebFront::Bdd WebFront_test_hardening WebFront_warnings WebFront_options)
 target_compile_features(bdd_self_test PRIVATE cxx_std_23)
 add_test(NAME BddSelfTest COMMAND bdd_self_test)
+# Each part of the framework compiles alone, and the core, which every test file includes, stays clear of the heavy
+# standard headers the optional parts bring (<chrono>, <thread>, <fstream>): the build fails otherwise.
+set(_bdd_header_checks)
+foreach(_part IN ITEMS Core Matchers Approx Eventually Runner)
+  set(_check "${CMAKE_CURRENT_BINARY_DIR}/bdd-headers/${_part}.cpp")
+  file(CONFIGURE OUTPUT "${_check}" CONTENT "#include <webfront/testing/bdd/${_part}.hpp>\n#include <webfront/testing/bdd/${_part}.hpp>\n")
+  list(APPEND _bdd_header_checks "${_check}")
+endforeach()
+set(_check "${CMAKE_CURRENT_BINARY_DIR}/bdd-headers/CoreIsLight.cpp")
+file(CONFIGURE OUTPUT "${_check}" CONTENT [=[
+#include <webfront/testing/bdd/Core.hpp>
+#if defined(_GLIBCXX_CHRONO) || defined(_GLIBCXX_THREAD) || defined(_GLIBCXX_FSTREAM) || defined(_LIBCPP_CHRONO) \
+    || defined(_LIBCPP_THREAD) || defined(_LIBCPP_FSTREAM)
+#error "bdd/Core.hpp includes <chrono>, <thread> or <fstream>: move what needs them to an optional part"
+#endif
+]=])
+list(APPEND _bdd_header_checks "${_check}")
+add_library(bdd_header_checks OBJECT ${_bdd_header_checks})
+target_link_libraries(bdd_header_checks PRIVATE WebFront::Bdd WebFront_warnings WebFront_options)
+target_compile_features(bdd_header_checks PRIVATE cxx_std_23)
+set_target_properties(bdd_header_checks PROPERTIES UNITY_BUILD OFF)
 # CTest registers one case per scenario whatever brackets or semicolons its title holds.
 add_executable(bdd_discovery_probe Main.cpp BddDiscoveryProbe.cpp)
 target_link_libraries(bdd_discovery_probe PRIVATE WebFront::Bdd WebFront_test_hardening WebFront_warnings WebFront_options)
@@ -59,8 +80,8 @@ list(APPEND TESTS_LIST WebKitGTKPolicyTests.cpp ContentPolicyTests.cpp HTTPServe
 list(APPEND TESTS_LIST FormsTests.cpp ReactStoreTests.cpp DomDocumentTests.cpp DomBatchTests.cpp JSFunctionTests.cpp TypeErasedFunctionTests.cpp MessagesTests.cpp IndexFSTests.cpp)
 list(APPEND TESTS_LIST FileSystemTests.cpp NativeFSTests.cpp DownloadsTests.cpp StorageTests.cpp NativeStorageTests.cpp PtyTests.cpp)
 list(APPEND TESTS_LIST DefaultFSTests.cpp StdnetShutdownTests.cpp ProfileLeaseTests.cpp SafePathTests.cpp UISubscribersTests.cpp)
-list(APPEND TESTS_LIST ReadBindingTests.cpp ViewAssociationTests.cpp BroadcastTests.cpp WebFrontTests.cpp WebLinkTests.cpp CEFPathsTests.cpp CEFMacrosTests.cpp)
-list(APPEND TESTS_LIST DeveloperTests.cpp WfDriverTests.cpp AutomationTests.cpp AutomationChannelTests.cpp AutomationDiscoveryTests.cpp AutomationMcpHttpTests.cpp JasmineConsumerTests.cpp HostTests.cpp LifeTests.cpp HostLoopTests.cpp StructuredShutdownTests.cpp JsFunctionSenderTests.cpp ApplicationTaskTests.cpp DeferredCallTests.cpp)
+list(APPEND TESTS_LIST ReadBindingTests.cpp ViewAssociationTests.cpp WatchTests.cpp WatchTreeTests.cpp WatchPassTests.cpp WatchWriteTests.cpp IntrospectionTests.cpp BridgeStateTests.cpp BroadcastTests.cpp SpaceTests.cpp WebFrontTests.cpp WebLinkTests.cpp CEFPathsTests.cpp CEFMacrosTests.cpp)
+list(APPEND TESTS_LIST DeveloperTests.cpp WfDriverTests.cpp AutomationTests.cpp AutomationChannelTests.cpp AutomationDiscoveryTests.cpp AutomationMcpHttpTests.cpp AutomationStateTests.cpp JasmineConsumerTests.cpp HostTests.cpp LifeTests.cpp HostLoopTests.cpp StructuredShutdownTests.cpp JsFunctionSenderTests.cpp ApplicationTaskTests.cpp DeferredCallTests.cpp)
 list(APPEND TESTS_LIST Main.cpp ScenarioIsolation.cpp FrontendUrlTests.cpp ApplicationUrlTests.cpp FrontendContractTests.cpp UIExecutorTests.cpp NativeWindowTests.cpp WindowRegistryTests.cpp CommandsTests.cpp EmbeddedCoreAssetsTests.cpp)
 if(WEBFRONT_USE_MDDLOG)
   list(APPEND TESTS_LIST MddlogLoggerTests.cpp MddlogTransportTests.cpp)
@@ -98,7 +119,7 @@ target_compile_definitions(tests PRIVATE WEBFRONT_PTY_PROBE="$<TARGET_FILE:pty_p
 # helpers share names.
 if(WEBFRONT_TEST_UNITY_BATCH GREATER 0)
   set(_heavy WebFrontTests ReadBindingTests ViewAssociationTests BroadcastTests CommandsTests ApplicationTaskTests DeferredCallTests StdnetShutdownTests FrontendContractTests JsFunctionSenderTests
-      AutomationTests ReactStoreTests DeveloperTests CEFMacrosTests JasmineConsumerTests WfDriverTests)
+      AutomationTests AutomationStateTests ReactStoreTests DeveloperTests CEFMacrosTests JasmineConsumerTests WfDriverTests)
   set_target_properties(tests PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE ${WEBFRONT_TEST_UNITY_BATCH})
   foreach(_source IN LISTS TESTS_LIST)
     cmake_path(GET _source STEM _stem)
@@ -304,7 +325,7 @@ add_test(NAME WebFrontDistribution
     COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DWORK=${CMAKE_CURRENT_BINARY_DIR}/distribution
         -DCONSUMER_CXX_COMPILER=${CMAKE_CXX_COMPILER} -DCONSUMER_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DCONSUMER_CONFIG=$<CONFIG>
         -P ${PROJECT_SOURCE_DIR}/test/cmake/CheckWebFrontDistribution.cmake)
-set_tests_properties(WebFrontDistribution PROPERTIES TIMEOUT 120)
+set_tests_properties(WebFrontDistribution PROPERTIES TIMEOUT 240)
 add_test(NAME BuildToolRequirements
     COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DWORK=${CMAKE_CURRENT_BINARY_DIR}/build-tool-requirements
         -P ${PROJECT_SOURCE_DIR}/test/cmake/CheckBuildToolRequirements.cmake)
@@ -403,6 +424,24 @@ add_test(NAME AddSubdirectoryConsumer
             -DENABLE_CACHE=OFF "-DCMAKE_CXX_COMPILER_LAUNCHER:STRING=$<TARGET_PROPERTY:tests,CXX_COMPILER_LAUNCHER>"
             -DCMAKE_BUILD_TYPE=$<CONFIG> -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
 set_tests_properties(AddSubdirectoryConsumer PROPERTIES TIMEOUT 600 LABELS portability)
+# webfront_embed_directory() from a parent project (#675): the embedded directory is served like the disk, and the build
+# follows changed, added and removed files.
+add_test(NAME EmbedDirectoryConsumer
+    COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
+        -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/embed-directory-consumer
+        -DCPM_MODULE=${CPM_DOWNLOAD_LOCATION}
+        "-DDEPENDENCY_ARGS=${_consumer_dependency_args}"
+        "-DTEST_GENERATOR=${CMAKE_GENERATOR}"
+        "-DTEST_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+        "-DTEST_CXX_COMPILER_LAUNCHER=$<TARGET_PROPERTY:tests,CXX_COMPILER_LAUNCHER>"
+        -DTEST_BUILD_TYPE=$<CONFIG>
+        -P ${PROJECT_SOURCE_DIR}/test/cmake/CheckEmbedDirectory.cmake)
+set_tests_properties(EmbedDirectoryConsumer PROPERTIES TIMEOUT 900 LABELS portability)
+# Its arguments and the names it refuses, without a compiler.
+add_test(NAME EmbedDirectoryArguments
+    COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR} -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/embed-directory-arguments
+        -P ${PROJECT_SOURCE_DIR}/test/cmake/CheckEmbedDirectoryArguments.cmake)
+set_tests_properties(EmbedDirectoryArguments PROPERTIES TIMEOUT 120)
 
 # Compile the real native frontend from a consuming project on the native desktop CI jobs.
 # Reuse the configured SDK source (including WebView2) and CPM bootstrap without network access.
@@ -442,6 +481,10 @@ endforeach()
 add_executable(gzip_cache_benchmark EXCLUDE_FROM_ALL GzipCacheBenchmark.cpp)
 target_link_libraries(gzip_cache_benchmark PRIVATE WebFront_test_hardening WebFront_warnings WebFront_options WebFront)
 
+# Manual timing evidence for the cost of the inspectors' counters on a call (ADR-027, section 7); never a timing-based test.
+add_executable(introspection_benchmark EXCLUDE_FROM_ALL IntrospectionBenchmark.cpp)
+target_link_libraries(introspection_benchmark PRIVATE WebFront_test_hardening WebFront_warnings WebFront_options WebFront)
+
 add_test(NAME TransportBenchmarksAreManual COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
     -P ${PROJECT_SOURCE_DIR}/test/cmake/CheckManualTransportBenchmarks.cmake)
 
@@ -474,6 +517,41 @@ target_compile_definitions(automation_distribution_guard PRIVATE WEBFRONT_DISTRI
 add_test(NAME AutomationAbsentFromDistribution
          COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target automation_distribution_guard --config $<CONFIG>)
 set_tests_properties(AutomationAbsentFromDistribution PROPERTIES PASS_REGULAR_EXPRESSION "does not exist in a distribution build")
+
+# The inspectors do not exist in a distribution build either (ADR-027, section 1): a bootstrapped developer application
+# compiled with WEBFRONT_DISTRIBUTION registers no webfront.inspector.* function.
+add_executable(inspector_distribution Main.cpp InspectorDistribution.cpp)
+target_link_libraries(inspector_distribution PRIVATE WebFront WebFront::Bdd WebFront_test_hardening WebFront_warnings WebFront_options)
+target_compile_definitions(inspector_distribution PRIVATE WEBFRONT_DISTRIBUTION=1)
+add_test(NAME InspectorsAbsentFromDistribution COMMAND inspector_distribution)
+
+# Destroying the handle of a watch from its own visitor, when its source refers to the application's objects, cannot be made
+# safe: the process writes a diagnostic that names the watch and where it was declared, then terminates (ADR-027, section 5).
+add_executable(watch_terminates WatchTerminates.cpp)
+target_link_libraries(watch_terminates PRIVATE WebFront WebFront_test_hardening WebFront_warnings WebFront_options)
+add_test(NAME WatchDestroyedFromItsVisitor COMMAND watch_terminates)
+set_tests_properties(WatchDestroyedFromItsVisitor PROPERTIES
+    PASS_REGULAR_EXPRESSION "The watch 'values' declared at app.cpp:12 was destroyed from its own operation.*terminated"
+    FAIL_REGULAR_EXPRESSION "the process survived" TIMEOUT 60 LABELS fast)
+
+# A buffers policy too small for the inspectors does not compile with what the developer environment instantiates
+# (inspect::limitsOf), also when only its maxMessageSize is too small (ADR-027, section 3).
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+  foreach(_case IN ITEMS "SMALL_BUFFER|an answer must hold a page of one node" "SMALL_MESSAGE|an answer must hold a page of one node"
+                         "SMALL_WRITE|a write must carry a text of 1 KiB")
+    string(REPLACE "|" ";" _case "${_case}")
+    list(GET _case 0 _name)
+    list(GET _case 1 _message)
+    add_test(NAME WatchPolicyRejects.${_name}
+        COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -I${PROJECT_SOURCE_DIR}/include
+            -DREJECT_${_name} ${CMAKE_CURRENT_SOURCE_DIR}/WatchPolicyRejects.cpp)
+    set_tests_properties(WatchPolicyRejects.${_name} PROPERTIES PASS_REGULAR_EXPRESSION "${_message}" TIMEOUT 60 LABELS fast)
+  endforeach()
+  # Without a small policy the same file compiles: the cases above fail only on their assertion.
+  add_test(NAME WatchPolicyRejects.NONE COMMAND ${CMAKE_CXX_COMPILER} -std=c++23 -fsyntax-only -I${PROJECT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/WatchPolicyRejects.cpp)
+  set_tests_properties(WatchPolicyRejects.NONE PROPERTIES TIMEOUT 60 LABELS fast)
+endif()
 
 # A project outside WebFront finds the installed WebFrontBdd package, writes scenarios and has CTest discover them (#647).
 # Only the top-level project installs the package, so only it can run this check.

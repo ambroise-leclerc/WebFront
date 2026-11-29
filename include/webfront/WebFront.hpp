@@ -12,9 +12,11 @@
 #include "BridgeError.hpp"
 #include "Broadcast.hpp"
 #include "DeferredCalls.hpp"
+#include "details/SpaceState.hpp"
 #include "dom/Document.hpp"
 #include "frontend/Frontend.hpp"
 #include "http/HTTPServer.hpp"
+#include "Introspection.hpp"
 #include "JsFunction.hpp"
 #include "JsFunctionSender.hpp"
 #include "networking/TCPNetworkingStdnet.hpp"
@@ -25,6 +27,7 @@
 #include "Task.hpp"
 #include "UISubscribers.hpp"
 #include "ViewAssociation.hpp"
+#include "Watches.hpp"
 #include "weblink/DomBatch.hpp"
 #include "weblink/Messages.hpp"
 #include "weblink/WebLink.hpp"
@@ -40,6 +43,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -56,7 +60,10 @@ namespace pty::detail {
 struct PageRegistration;
 }  // namespace pty::detail
 
-inline constexpr std::string_view version = "1.2.0";
+template <typename App>
+class BasicSpace;
+
+inline constexpr std::string_view version = "1.3.0";
 
 namespace testing {
 /// Test-only access to the connection identifiers of an application; not part of the API.
@@ -191,6 +198,14 @@ public:
         return webFront->isLocalClient(webLinkId, generation);
     }
 
+    /// The path on which this browser opened its bridge, decoded and normalized as a file request reads it (a '+' stays a
+    /// '+', "%20" is a space), without the query: by default the directory of its page, "/" for a page at the root, "/a/b/" for `/a/b/index.html`. Under a
+    /// space, the path within it: "/" for a page of `/s/abc/`, "/sub/" for one of `/s/abc/sub/`. The client chooses it,
+    /// so it locates the page and proves nothing. Still known to the closed handlers; empty once the connection is released.
+    [[nodiscard]] std::string path() const {
+        return webFront->pathOf(webLinkId, generation);
+    }
+
     /// A read URL on `route` for this browser's connection: the page reads it with `<img>`, `<video>`, `fetch` or a
     /// download; `path` is what the route's handler receives (ReadGrant::rest). Unless `options.transferable`, the URL
     /// works only from the browser client of this connection and only while the connection is open; it stays valid for
@@ -307,7 +322,9 @@ auto makeDeferredHandler(Function&& function) {
                     state->second);
             },
             state->first);
-        return networking::ex::let_value(networking::ex::just(std::move(state)), [sender = std::move(sender)](auto&) mutable {
+        // The callable is kept with the state until the sender completes: its coroutine refers to the callable's captures,
+        // which must outlive a registration released meanwhile (a space destroyed while the call runs).
+        return networking::ex::let_value(networking::ex::just(std::move(state), callable), [sender = std::move(sender)](auto&, auto&) mutable {
             return std::move(sender);
         });
     };
@@ -407,8 +424,26 @@ struct ApplyArgs;
 template <typename R, typename... Args>
 struct ApplyArgs<R, std::tuple<Args...>> {
     template <typename Self, typename Function>
-    static bool invoke(Self& self, std::string functionName, Function&& function) {
-        return self.template cppFunction<R, Args...>(std::move(functionName), std::forward<Function>(function));
+    static bool invoke(Self& self, std::string functionName, Function&& function, const std::source_location& location) {
+        return self.template cppFunction<R, Args...>(std::move(functionName), std::forward<Function>(function), location);
+    }
+};
+
+/// The TypeScript type of what a callback that answers later resolves its Promise with: the result of a task
+/// (ResultTask<R>), the single value of another sender when its completions can be read without an environment, else `unknown`.
+template <typename Sender>
+struct DeferredTypescript {
+    static std::string name() {
+        if constexpr (requires { typename deferred_value_t<Sender>::type; })
+            return inspect::typescriptType<typename deferred_value_t<Sender>::type>();
+        else
+            return "unknown";
+    }
+};
+template <typename Result, typename Environment>
+struct DeferredTypescript<networking::ex::task<Result, Environment>> {
+    static std::string name() {
+        return inspect::typescriptType<Result>();
     }
 };
 
@@ -431,17 +466,23 @@ void rejectWithBridgeCode(Link& link, msg::CallId callId, std::string_view code,
         link.sendFrame(makeFailureFrame<Net, Policy>(callId, makeBridgeError(code, message)));
 }
 
-/// A self-contained return message carrying `value`, or the failure of its encoding (a string over the message size).
+/// A self-contained return message carrying `value`; throws when the value cannot be encoded (a string over the message size).
 template <typename Net, http::BuffersPolicyType Policy, typename Value>
-websocket::Frame<Net> makeValueFrame(msg::CallId callId, const Value& value) {
+websocket::Frame<Net> encodeValueFrame(msg::CallId callId, const Value& value) {
     msg::FunctionReturn<Policy> result;
     result.setCallId(callId);
     websocket::Frame<Net> frame{std::span(reinterpret_cast<const std::byte*>(result.header().data()), result.header().size())};
+    if constexpr (!std::is_void_v<Value>)
+        result.encodeParameter(value, frame);
+    frame.freeze();
+    return frame;
+}
+
+/// A self-contained return message carrying `value`, or the failure of its encoding.
+template <typename Net, http::BuffersPolicyType Policy, typename Value>
+websocket::Frame<Net> makeValueFrame(msg::CallId callId, const Value& value) {
     try {
-        if constexpr (!std::is_void_v<Value>)
-            result.encodeParameter(value, frame);
-        frame.freeze();
-        return frame;
+        return encodeValueFrame<Net, Policy>(callId, value);
     } catch (const std::exception& error) {
         return makeFailureFrame<Net, Policy>(callId, error);
     }
@@ -457,12 +498,16 @@ websocket::Frame<Net> makeVoidFrame(msg::CallId callId) {
     return frame;
 }
 
+/// `record`, when the function has one, counts each call and its failure, whether it comes from the arguments, from the
+/// callback or from the encoding of its value (ADR-027, section 7).
 template <typename Net, http::BuffersPolicyType Policy, typename R, typename Callable>
-auto makeCppFunctionResponder(Callable&& callable) {
-    return [callable = std::forward<Callable>(callable)](std::span<const std::byte> data, auto& link, msg::CallId callId, auto&&... caller) mutable {
+auto makeCppFunctionResponder(Callable&& callable, std::shared_ptr<inspect::FunctionRecord> record = {}) {
+    return [callable = std::forward<Callable>(callable),
+            record   = std::move(record)](std::span<const std::byte> data, auto& link, msg::CallId callId, auto&&... caller) mutable {
         msg::FunctionReturn<Policy> result;
         result.setCallId(callId);
-        websocket::Frame<Net> frame{std::span(reinterpret_cast<const std::byte*>(result.header().data()), result.header().size())};
+        websocket::Frame<Net>      frame{std::span(reinterpret_cast<const std::byte*>(result.header().data()), result.header().size())};
+        const inspect::CallMeasure measure{record.get()};  // the handler owns the record while it runs
         // A failure may come from the callback or from encoding its value (a string over the wire
         // limit), which can leave 'result' partly encoded: failures are sent in a fresh message.
         try {
@@ -474,8 +519,10 @@ auto makeCppFunctionResponder(Callable&& callable) {
                 frame.freeze();
             }
         } catch (const std::exception& error) {
+            measure.failed(error.what());
             frame = makeFailureFrame<Net, Policy>(callId, error);
         } catch (...) {
+            measure.failed("Unknown C++ exception");
             frame = makeFailureFrame<Net, Policy>(callId, std::runtime_error{"Unknown C++ exception"});
         }
         if (callId != 0)
@@ -726,12 +773,26 @@ template <typename NetProvider,
           http::BuffersPolicyType Policy   = http::DefaultBuffersPolicy,
           frontend::FrontendType  Frontend = frontend::DefaultFrontend>
 class BasicWF {
+    template <typename>
+    friend class BasicSpace;
+
 public:
     using Net              = NetProvider;
     using BufferPolicy     = Policy;
     using FrontendProvider = Frontend;
     using UI               = BasicUI<BasicWF<Net, Filesystem, Policy, Frontend>>;
+    /// The part of the application that one user's pages see when it serves several (see spaces()).
+    using Space = BasicSpace<BasicWF>;
+    /// Decides, for a segment under a family's prefix that has no space, to create it (`Space{app, prefix, segment}`) and
+    /// return nothing, or to refuse it with the reply returned (404 for an unknown session, 503 for a full server...).
+    using SpaceResolver = std::function<std::optional<http::RouteReply>(std::string_view segment)>;
 
+private:
+    using CppHandler        = std::function<void(std::span<const std::byte>, WebLink<Net, Policy>&, msg::CallId, UI)>;
+    using SpaceState        = detail::SpaceState<UI, CppHandler>;
+    using SpaceRegistryType = detail::SpaceRegistry<SpaceState>;
+
+public:
     // Newcomer-friendly defaults: loopback address, port 9002 (a free one when it is taken), no local document root.
     BasicWF() : BasicWF(WebFrontConfig{}) { }
 
@@ -751,11 +812,18 @@ private:
           ptyPagesAllowed(config.allowPtyPages),
           idsCounter(0) {
         // Links are created on the server thread, outside the lock: identifiers are only assigned here.
-        httpServer.onUpgrade([this](typename Net::Socket&& socket) {
+        httpServer.onUpgrade([this](typename Net::Socket&& socket, const http::UpgradeSpace& resolved) {
             WebLinkId         id{};
             WebLinkGeneration generation{};
+            // The very space resolved for the upgrade request, never another that took its segment since: one destroyed
+            // meanwhile (checked below, under the lock its destruction takes) leaves the socket to close.
+            auto space = std::static_pointer_cast<SpaceState>(resolved.target);
+            if (!resolved.path.empty() && !space)
+                return;
             {
                 std::scoped_lock lock{linksMutex};
+                if (space && !space->alive)
+                    return;
                 while (webLinks.contains(idsCounter))
                     ++idsCounter;
                 id         = idsCounter++;
@@ -779,6 +847,11 @@ private:
                 false);
             {
                 std::scoped_lock lock{linksMutex};
+                if (space) {
+                    if (!space->alive)
+                        return;  // destroyed meanwhile: the link, never started, closes the socket
+                    ++space->pages;
+                }
                 webLinks.emplace(id,
                                  Connection{.link           = link,
                                             .generation     = generation,
@@ -787,7 +860,9 @@ private:
                                             .stage          = Connection::Stage::handshaking,
                                             .deferred       = {},
                                             .viewAssociated = false,
-                                            .loopbackPeer   = loopbackPeer});
+                                            .loopbackPeer   = loopbackPeer,
+                                            .space          = std::move(space),
+                                            .path           = resolved.requestPath});
             }
             link->start();  // registered first: every event it dispatches finds it
         });
@@ -816,6 +891,11 @@ public:
     }
 
     ~BasicWF() noexcept {
+        {
+            // A space destroyed after its application only releases what it holds.
+            std::scoped_lock lock{spaceRegistry->mutex};
+            spaceRegistry->attached = false;
+        }
         stopAndJoinServer();
         // Coroutine cleanup may use its UI, so links stay alive through the join.
         httpServer.drainUntilJoined();
@@ -857,6 +937,52 @@ public:
      */
     [[nodiscard]] http::RouteTable::Registration addRoute(std::string prefix, http::RouteHandler handler, http::RouteOptions options) {
         return httpServer.addRoute(std::move(prefix), std::move(handler), std::move(options));
+    }
+
+    /** @brief Declares that the segment following `prefix` (absolute, ending with '/', such as "/s/") is a secret, a capability
+     * such as a session's identifier: WebFront never writes it to its logs, for files, routes, WebSocket upgrades and their
+     * failures alike ("/s/<id>/index.html" is logged with a star in place of `<id>`), nor the message of an error raised
+     * while serving such a path. A family of spaces (spaces()) always masks its segment so. Throws std::invalid_argument
+     * for a malformed prefix. Thread-safe; declare the prefixes before the pages can request them.
+     */
+    void addSecretPrefix(std::string_view prefix) {
+        httpServer.addSecretPrefix(prefix);
+    }
+
+    /** @brief Declares a family of spaces under `prefix` (absolute, ending with '/', such as "/s/"): an HTTP request or a
+     * WebSocket whose path starts with `prefix + segment + "/"` belongs to the space `segment` (see BasicSpace), and is
+     * served as its path without that start would be at the root: a page with relative URLs works at `/s/abc/` as at `/`.
+     *
+     * `resolver` is called on the server context for a segment that has no space: it creates the space, which the
+     * application owns (`std::make_unique<Space>(app, prefix, segment)`), and returns nothing, or returns the reply that
+     * refuses it, which reaches the browser; returning nothing without creating the space answers 404. A space may also be
+     * created beforehand, outside the resolver. Without a call to spaces(), nothing changes for the application. Throws
+     * std::invalid_argument for a malformed prefix, a prefix that overlaps another family's, or an empty resolver.
+     * Thread-safe; declare the families before the pages can request them.
+     */
+    void spaces(std::string prefix, SpaceResolver resolver) {
+        if (!resolver)
+            throw std::invalid_argument("A family of spaces needs a resolver");
+        httpServer.mount(prefix,
+                         [this, prefix, resolve = std::make_shared<const SpaceResolver>(std::move(resolver))](std::string_view segment) -> http::MountAnswer {
+                             const auto path   = prefix + std::string(segment) + "/";
+                             const auto routes = [&]() -> std::optional<http::MountAnswer> {
+                                 if (const auto found = spaceRegistry->find(path))
+                                     return http::MountAnswer{.routes = found->routeTable(), .refusal = {}, .target = found};
+                                 return std::nullopt;
+                             };
+                             if (auto existing = routes())
+                                 return std::move(*existing);
+                             if (!detail::validSpaceSegment(segment))
+                                 return {.routes = nullptr, .refusal = http::textReply(http::Response::notFound, "Not Found\n"), .target = nullptr};
+                             if (auto refusal = (*resolve)(segment))
+                                 return {.routes = nullptr, .refusal = std::move(refusal), .target = nullptr};
+                             if (auto created = routes())
+                                 return std::move(*created);
+                             return {.routes = nullptr, .refusal = http::textReply(http::Response::notFound, "Not Found\n"), .target = nullptr};
+                         });
+        std::scoped_lock lock{spaceRegistry->mutex};
+        spaceRegistry->families.push_back(std::move(prefix));
     }
 
     /** @brief Registers a route whose URLs are read grants (UI::grantRead): `handler` is called only for a request that
@@ -962,6 +1088,18 @@ private:
     friend struct testing::ConnectionIds;  // lets a test start the identifiers near their wrap
     template <typename>
     friend struct testing::LaunchSecret;   // lets a test present the secret an embedded view would
+    template <typename Network, frontend::FrontendType DeveloperFrontend, fs::Provider... Extra>
+    friend class DeveloperAppWithNetwork;  // installs the inspectors' reserved functions (reservedCppFunction)
+
+    /// Registers one of WebFront's own reserved functions (`webfront.inspector.*`), which cppFunction refuses to the
+    /// application. Only the developer environment calls it, and a name already taken is an error, never ignored: the
+    /// inspectors' callbacks are WebFront's or none (ADR-027, section 1).
+    template <typename R, typename... Args>
+    void reservedCppFunction(std::string functionName, auto&& function) {
+        // No record: the inspectors do not list their own functions, whose calls would be those of the inspector itself.
+        if (!cppFunctions.try_emplace(functionName, makeCppHandler<R, Args...>(std::forward<decltype(function)>(function))).second)
+            throw std::logic_error("webfront: the reserved function " + functionName + " is already registered");
+    }
 
     /// Sends `call` to each browser not reported closed whose onUIStarted handlers have returned: at once, on the
     /// calling thread and outside every lock. For a browser whose handlers are running, `call` is kept, within its
@@ -969,13 +1107,14 @@ private:
     /// Returns once `call` is queued or kept for every browser: a call that follows it (same thread, or synchronized
     /// after it) comes after it. Overlapping calls are not ordered: holding linksMutex while writing would not order
     /// them either, and would hold a WebFront lock while the write starts.
-    void sendToStartedLinks(const detail::BroadcastCall<Net>& call) {
+    /// With `only`, the browsers of that space alone.
+    void sendToStartedLinks(const detail::BroadcastCall<Net>& call, const SpaceState* only = nullptr) {
         std::vector<std::shared_ptr<WebLink<Net, Policy>>> started;
         {
             std::scoped_lock lock{linksMutex};
             started.reserve(webLinks.size());
             for (auto& [id, connection] : webLinks) {
-                if (connection.closed)
+                if (connection.closed || (only && connection.space.get() != only))
                     continue;
                 if (connection.stage == Connection::Stage::started)
                     started.push_back(connection.link);
@@ -1017,6 +1156,12 @@ private:
         if (!isEmbeddedView(id, generation))
             return std::unexpected(frontend::NativeWindowError::notEmbedded);
         return nativeWindow().get();
+    }
+
+    [[nodiscard]] std::string pathOf(WebLinkId id, WebLinkGeneration generation) const {
+        std::scoped_lock lock{linksMutex};
+        const auto       found = webLinks.find(id);
+        return found != webLinks.end() && found->second.generation == generation ? found->second.path : std::string{};
     }
 
     [[nodiscard]] bool isLocalClient(WebLinkId id, WebLinkGeneration generation) const {
@@ -1079,15 +1224,7 @@ public:
     /// A starting browser that is skipped misses the call: send states that every browser must follow with broadcast().
     template <std::invocable<UI> Function>
     void forEachUI(Function&& function) {
-        std::vector<UI> started;
-        {
-            std::scoped_lock lock{linksMutex};
-            for (const auto& [id, connection] : webLinks)
-                if (!connection.closed && connection.stage == Connection::Stage::started)
-                    started.emplace_back(*this, id, connection.generation);
-        }
-        for (const auto& ui : started)
-            std::invoke(function, ui);
+        forEachUIIn(nullptr, std::forward<Function>(function));
     }
 
     /// A function object calling `functionName` on every started browser, fire-and-forget, from any thread; see
@@ -1111,24 +1248,14 @@ public:
      * @tparam Args parameters of the CppFunction
      * @param functionName
      * @param function
+     * @param location where the function is registered, which the inspectors show (ADR-027, section 7): leave its default
      * @return false when a function of that name was already registered, which stays registered
+     * @throws std::invalid_argument for a name starting with `webfront.inspector.`, reserved to WebFront (ADR-027)
      */
     template <typename R, typename... Args>
-    bool cppFunction(std::string functionName, auto&& function) {
-        if constexpr (detail::deferred_result<R>)
-            return registerDeferred<R, Args...>(std::move(functionName), std::forward<decltype(function)>(function));
-        else if constexpr (detail::takes_caller<UI, Args...>::value)
-            return registerWithCaller<R, Args...>(std::move(functionName), std::forward<decltype(function)>(function));
-        else {
-            auto callable  = detail::makeCppFunctionHandler<Policy, R, Args...>(std::forward<decltype(function)>(function));
-            auto responder = detail::makeCppFunctionResponder<Net, Policy, R>(std::move(callable));
-            return cppFunctions
-                .try_emplace(std::move(functionName),
-                             [responder](std::span<const std::byte> data, WebLink<Net, Policy>& link, msg::CallId callId, UI) mutable {
-                                 responder(data, link, callId);
-                             })
-                .second;
-        }
+    bool cppFunction(std::string functionName, auto&& function, std::source_location location = std::source_location::current()) {
+        refuseReservedName(functionName);
+        return registerCppFunction<R, Args...>(std::move(functionName), std::forward<decltype(function)>(function), location);
     }
 
     /**
@@ -1142,10 +1269,12 @@ public:
      *
      * @param functionName
      * @param function
+     * @param location where the function is registered, which the inspectors show (ADR-027, section 7): leave its default
      * @return false when a function of that name was already registered, which stays registered
+     * @throws std::invalid_argument for a name starting with `webfront.inspector.`, reserved to WebFront (ADR-027)
      */
     template <typename Function>
-    bool cppFunction(std::string functionName, Function&& function) {
+    bool cppFunction(std::string functionName, Function&& function, std::source_location location = std::source_location::current()) {
         using Callable = std::remove_cvref_t<Function>;
         static_assert(detail::has_callable_traits<Callable>,
                       "webfront::BasicWF::cppFunction: could not deduce this callable's signature. Generic "
@@ -1153,9 +1282,247 @@ public:
                       "cppFunction<ReturnType, ArgTypes...>(name, callable).");
         using Traits = detail::callable_traits<Callable>;
         using Args   = typename detail::caller_aware_args<UI, typename Traits::RawArgs, typename Traits::DecayedArgs>::type;
-        return detail::ApplyArgs<typename Traits::Return, Args>::invoke(*this, std::move(functionName), std::forward<Function>(function));
+        return detail::ApplyArgs<typename Traits::Return, Args>::invoke(*this, std::move(functionName), std::forward<Function>(function), location);
     }
 
+    /**
+     * @brief The C++ functions registered now, the application's and its spaces', in the order of their registration: name,
+     * signature written in TypeScript, where each was registered, whether it receives the calling UI or answers later, and
+     * the counts of its calls (ADR-027, section 7). A copy taken at one moment; callable from any thread. The functions of
+     * WebFront's own inspectors (`webfront.inspector.*`) are not listed. Empty in a distribution build, which records nothing.
+     */
+    [[nodiscard]] std::vector<inspect::FunctionInfo> registeredFunctions() const {
+        return functionRegistry->list();
+    }
+
+    /// The counter of the calls C++ makes to the JavaScript function `functionName`, null while no inspector can read it
+    /// (outside the developer environment, and in a distribution build). For the bridge's own call objects.
+    [[nodiscard]] std::shared_ptr<inspect::JsCallCounter> jsCallCounter(std::string_view functionName) const {
+        return jsCalls ? jsCalls->counter(functionName) : nullptr;
+    }
+
+    /// Where a call object that may start its calls later finds that counter then (JsFunctionSender); null in a
+    /// distribution build. It stays valid after the application is gone.
+    [[nodiscard]] const std::shared_ptr<inspect::JsCallSource>& jsCallSource() const noexcept {
+        return jsCalls;
+    }
+
+    /**
+     * @brief Declares a watch: an object or a container of the application that the inspectors of the developer environment
+     * show as a tree and refresh (ADR-027, section 5; docs/WATCHES.md). The watch exists while the returned handle lives.
+     *
+     * `source` reaches the object, and every operation of the inspectors (a page, a pass of differences, a value, a write)
+     * runs whole inside the access it defines:
+     * - a visitor, `[&](webfront::inspect::Visit<const T> visit) { std::scoped_lock lock{m}; visit(object); }`, is called by
+     *   WebFront and calls the visit once with the object under its own lock: it is the form of an object shared between
+     *   threads, and `Visit<T>` makes the watch writable;
+     * - an accessor, `[&] -> const T& { return object; }`, returns a reference, read on the thread that runs the operation
+     *   (correct only for an object that thread alone touches), or a copy. A lock taken inside an accessor protects nothing.
+     *
+     * `executor` (`app.uiExecutor()`, a host's loop: anything whose `schedule()` gives a sender) is the thread that owns the
+     * object: the source and the whole operation run there, in the order the calls were received. Without one they run on
+     * the server thread, the one of the `cppFunction` callbacks. An accessor that returns a non-constant reference is
+     * writable with an executor only.
+     *
+     * `mutator`, `[](T& object, std::string_view path, std::string_view text) { ... }`, applies a write its own way and
+     * throws to refuse it; without one a value is assigned. Values are writable only when the source is.
+     *
+     * Destroying the handle waits for an operation that another thread started: destroy it outside every lock the source
+     * takes and outside the executor. Destroying it from the operation itself terminates the process, after a diagnostic.
+     * The overloads that take a `std::shared_ptr<State>` never wait and allow both: see below.
+     *
+     * Outside the developer environment (`bootstrap("developer")`), and in a distribution build, nothing is registered and
+     * the handle is empty: declare the watches after bootstrap(). Inside, a watch costs an entry in a table until an
+     * inspector reads it. Callable from any thread.
+     *
+     * @throws std::invalid_argument for an empty name, a name longer than 256 bytes, or the name of a live watch
+     */
+    template <inspect::WatchSource Source>
+    [[nodiscard]] inspect::Watch watch(std::string name, Source&& source, std::source_location location = std::source_location::current()) {
+        using Shape = inspect::SourceShape<std::decay_t<Source>>;
+        return declareWatch<Shape>(std::move(name),
+                                   location,
+                                   std::forward<Source>(source),
+                                   std::shared_ptr<inspect::NoState>{},
+                                   inspect::NoExecutor{},
+                                   inspect::NoMutator{});
+    }
+    template <inspect::WatchSource Source, inspect::WatchExecutor Executor>
+    [[nodiscard]] inspect::Watch watch(std::string name, Source&& source, Executor executor, std::source_location location = std::source_location::current()) {
+        using Shape = inspect::SourceShape<std::decay_t<Source>>;
+        return declareWatch<Shape>(std::move(name),
+                                   location,
+                                   std::forward<Source>(source),
+                                   std::shared_ptr<inspect::NoState>{},
+                                   std::move(executor),
+                                   inspect::NoMutator{});
+    }
+    template <inspect::WatchSource Source, inspect::WatchMutator<typename inspect::SourceShape<std::decay_t<Source>>::Object> Mutator>
+    [[nodiscard]] inspect::Watch watch(std::string name, Source&& source, Mutator mutator, std::source_location location = std::source_location::current()) {
+        using Shape = inspect::SourceShape<std::decay_t<Source>>;
+        return declareWatch<Shape>(std::move(name),
+                                   location,
+                                   std::forward<Source>(source),
+                                   std::shared_ptr<inspect::NoState>{},
+                                   inspect::NoExecutor{},
+                                   std::move(mutator));
+    }
+    template <inspect::WatchSource                                                               Source,
+              inspect::WatchExecutor                                                             Executor,
+              inspect::WatchMutator<typename inspect::SourceShape<std::decay_t<Source>>::Object> Mutator>
+    [[nodiscard]] inspect::Watch
+    watch(std::string name, Source&& source, Executor executor, Mutator mutator, std::source_location location = std::source_location::current()) {
+        using Shape = inspect::SourceShape<std::decay_t<Source>>;
+        return declareWatch<Shape>(std::move(name),
+                                   location,
+                                   std::forward<Source>(source),
+                                   std::shared_ptr<inspect::NoState>{},
+                                   std::move(executor),
+                                   std::move(mutator));
+    }
+
+    /**
+     * @brief Declares a watch whose source owns its state: each operation keeps `owner` alive while it runs, and the source
+     * captures nothing else by reference. It receives the state, `[](State& state, inspect::Visit<T> visit) {
+     * std::scoped_lock lock{state.mutex}; visit(state.value); }` (or `[](State& state) -> T& { ... }`).
+     *
+     * Destroying the handle then never waits: it may be destroyed under the lock the source takes, and from the operation
+     * itself (source, visitor or mutator). An operation in progress ends on a state that still lives, and its answer is
+     * replaced by the refusal `webfront.inspector.unknown`. It is the form to choose when the order of destruction cannot
+     * be guaranteed. The other parameters are those of the overloads above.
+     */
+    template <typename State, inspect::OwnedWatchSource<State> Source>
+    [[nodiscard]] inspect::Watch
+    watch(std::string name, std::shared_ptr<State> owner, Source&& source, std::source_location location = std::source_location::current()) {
+        using Shape = inspect::OwnedSourceShape<std::decay_t<Source>, State>;
+        return declareWatch<Shape>(std::move(name),
+                                   location,
+                                   std::forward<Source>(source),
+                                   requireOwner(std::move(owner)),
+                                   inspect::NoExecutor{},
+                                   inspect::NoMutator{});
+    }
+    template <typename State, inspect::OwnedWatchSource<State> Source, inspect::WatchExecutor Executor>
+    [[nodiscard]] inspect::Watch
+    watch(std::string name, std::shared_ptr<State> owner, Source&& source, Executor executor, std::source_location location = std::source_location::current()) {
+        using Shape = inspect::OwnedSourceShape<std::decay_t<Source>, State>;
+        return declareWatch<Shape>(std::move(name),
+                                   location,
+                                   std::forward<Source>(source),
+                                   requireOwner(std::move(owner)),
+                                   std::move(executor),
+                                   inspect::NoMutator{});
+    }
+    template <typename State,
+              inspect::OwnedWatchSource<State>                                                               Source,
+              inspect::WatchMutator<typename inspect::OwnedSourceShape<std::decay_t<Source>, State>::Object> Mutator>
+    [[nodiscard]] inspect::Watch
+    watch(std::string name, std::shared_ptr<State> owner, Source&& source, Mutator mutator, std::source_location location = std::source_location::current()) {
+        using Shape = inspect::OwnedSourceShape<std::decay_t<Source>, State>;
+        return declareWatch<Shape>(std::move(name),
+                                   location,
+                                   std::forward<Source>(source),
+                                   requireOwner(std::move(owner)),
+                                   inspect::NoExecutor{},
+                                   std::move(mutator));
+    }
+    template <typename State,
+              inspect::OwnedWatchSource<State>                                                               Source,
+              inspect::WatchExecutor                                                                         Executor,
+              inspect::WatchMutator<typename inspect::OwnedSourceShape<std::decay_t<Source>, State>::Object> Mutator>
+    [[nodiscard]] inspect::Watch watch(std::string            name,
+                                       std::shared_ptr<State> owner,
+                                       Source&&               source,
+                                       Executor               executor,
+                                       Mutator                mutator,
+                                       std::source_location   location = std::source_location::current()) {
+        using Shape = inspect::OwnedSourceShape<std::decay_t<Source>, State>;
+        return declareWatch<Shape>(std::move(name),
+                                   location,
+                                   std::forward<Source>(source),
+                                   requireOwner(std::move(owner)),
+                                   std::move(executor),
+                                   std::move(mutator));
+    }
+
+private:
+    template <typename State>
+    static std::shared_ptr<State> requireOwner(std::shared_ptr<State> owner) {
+        if (!owner)
+            throw std::invalid_argument("webfront::BasicWF::watch(): an owning watch needs the state it owns");
+        return owner;
+    }
+
+    template <typename Shape, typename Source, typename State, typename Executor, typename Mutator>
+    [[nodiscard]] inspect::Watch
+    declareWatch(std::string name, const std::source_location& location, Source&& source, std::shared_ptr<State> owner, Executor executor, Mutator mutator) {
+        inspect::WatchRegistry::checkName(name);
+        if constexpr (inspect::introspection) {
+            const auto registry = inspectorRegistry();
+            if (!registry)
+                return {};
+            const auto id = registry->add(inspect::makeWatch<Shape>(std::move(name),
+                                                                    inspect::locationText(location),
+                                                                    std::forward<Source>(source),
+                                                                    std::move(owner),
+                                                                    std::move(executor),
+                                                                    std::move(mutator)));
+            return inspect::Watch{registry, id};
+        } else {
+            static_cast<void>(location), static_cast<void>(source), static_cast<void>(owner), static_cast<void>(executor), static_cast<void>(mutator);
+            return {};
+        }
+    }
+
+    /// The names of the inspectors belong to WebFront: an application can neither hide one nor pose as one (ADR-027, section 1).
+    static void refuseReservedName(std::string_view functionName) {
+        if (inspect::isReservedName(functionName))
+            throw std::invalid_argument("webfront::BasicWF::cppFunction(): names starting with 'webfront.inspector.' are reserved to WebFront");
+    }
+
+    template <typename R, typename... Args>
+    bool registerCppFunction(std::string functionName, auto&& function, const std::source_location& location) {
+        if (cppFunctions.contains(functionName))
+            return false;
+        // The record is listed once the registration is accepted: nothing reads a function that is not registered.
+        const auto record = recordFunction<R, Args...>(functionName, location);
+        const bool added =
+            cppFunctions.try_emplace(std::move(functionName), makeCppHandler<R, Args...>(std::forward<decltype(function)>(function), record)).second;
+        if (added)
+            publishFunction(record);
+        return added;
+    }
+
+    /// Lists the record of a function whose registration was accepted (null in a distribution build).
+    void publishFunction(const std::shared_ptr<inspect::FunctionRecord>& record) {
+        if (record)
+            functionRegistry->publish(record);
+    }
+
+    /// What the inspectors keep of a function about to be registered (ADR-027, section 7), owned by its handler and not
+    /// listed until publishFunction(): a registration that is refused, or a function released with its space, takes its
+    /// record with it. Null in a distribution build. `scope` is the path of the space that registers it.
+    template <typename R, typename... Args>
+    [[nodiscard]] std::shared_ptr<inspect::FunctionRecord>
+    recordFunction(std::string_view functionName, const std::source_location& location, std::string_view scope = {}) {
+        if constexpr (inspect::introspection) {
+            constexpr bool           caller   = detail::takes_caller<UI, Args...>::value;
+            constexpr bool           deferred = detail::deferred_result<R>;
+            std::vector<std::string> parameters{inspect::typescriptType<Args>()...};
+            if (caller)
+                parameters.erase(parameters.begin());  // the calling UI does not come from JavaScript
+            std::string result;
+            if constexpr (deferred)
+                result = detail::DeferredTypescript<std::remove_cvref_t<R>>::name();
+            else
+                result = inspect::typescriptType<R>();
+            return functionRegistry->prepare(functionName, inspect::typescriptSignature(parameters, result), caller, deferred, location, scope);
+        } else {
+            return nullptr;
+        }
+    }
+
+public:
     enum class WindowAction { none, closeWindow };
 #ifdef _MSC_VER
     // A Frontend::open() that unconditionally throws (e.g. CEFFrontend::open() when CEF support
@@ -1488,7 +1855,133 @@ protected:
             windowOptions.background = "#141821";
     }
 
+    /// The table of the watches, null until the developer bootstrap enabled it.
+    [[nodiscard]] std::shared_ptr<inspect::WatchRegistry> inspectorRegistry() const {
+        std::scoped_lock lock{watchRegistryMutex};
+        return watchRegistry;
+    }
+
+    /// Whether the application chose WebFrontConfig::trustLoopbackClients: a new connection that is not proven would then
+    /// be a local client when its peer is the loopback (the inspectors' containers, ADR-027 section 8).
+    [[nodiscard]] bool trustsLoopbackClients() const noexcept {
+        return trustLoopbackClients;
+    }
+
 private:
+    /// The run of show() that owns the interface: its epoch and the interface loop's session, empty when none runs. Read when a
+    /// request is admitted (DeveloperAppWithNetwork, a friend), then checked on the interface thread with isCurrentShowSession():
+    /// a request admitted for one run never opens or closes a window of the next one.
+    struct ShowSession {
+        std::uint64_t                      epoch{};
+        std::optional<frontend::UISession> session;
+    };
+    [[nodiscard]] ShowSession currentShowSession() const {
+        if constexpr (supportsSecondaryWindow) {
+            const auto epoch = showEpoch.load();
+            if (epoch % 2 == 0)
+                return {};
+            auto session = Frontend::uiExecutor().session();
+            if (!session || session->thread != showThread.load() || showEpoch.load() != epoch)
+                return {};
+            return {epoch, std::move(session)};
+        } else {
+            return {};
+        }
+    }
+    [[nodiscard]] bool isCurrentShowSession(const ShowSession& bound) const {
+        if (!bound.session)
+            return false;
+        const auto now = currentShowSession();
+        return now.epoch == bound.epoch && now.session == bound.session;
+    }
+
+    /// For the developer environment's bootstrap only (DeveloperAppWithNetwork, a friend): from now on, watch() registers in
+    /// the table that the inspectors read (ADR-027). Returns that table. Private, so that no other subclass gives watch() a
+    /// table without the bootstrap or in a distribution build, where the handle must stay empty (section 1).
+    std::shared_ptr<inspect::WatchRegistry> enableInspectors() {
+        std::scoped_lock lock{watchRegistryMutex};
+        if (!watchRegistry) {
+            watchRegistry             = std::make_shared<inspect::WatchRegistry>();
+            watchRegistry->diagnostic = [](std::string_view message) {
+                log::warn("{}", message);
+            };
+        }
+        if (jsCalls)
+            jsCalls->enable();
+        return watchRegistry;
+    }
+
+    /// What the inspectors keep for the connection of `caller` (its memory of each watch), freed when it closes. Throws
+    /// when the connection is gone.
+    [[nodiscard]] std::shared_ptr<inspect::WatchSession> inspectorSession(const UI& caller) const {
+        const auto registry   = inspectorRegistry();
+        const auto generation = deferredCallsOf(caller).second;
+        if (!registry || generation == 0)
+            throw detail::makeBridgeError(bridge_code::disconnected, "The connection is closed");
+        return registry->session(generation);
+    }
+
+    /// Frees what the inspectors keep for a connection that closed.
+    void forgetInspectorSession(WebLinkGeneration generation) const noexcept {
+        if (const auto registry = inspectorRegistry())
+            registry->forget(generation);
+    }
+
+    /// For the inspectors' functions (DeveloperAppWithNetwork): what cppFunction registered, and the calls made to JavaScript.
+    [[nodiscard]] const std::shared_ptr<inspect::FunctionRegistry>& inspectedFunctions() const noexcept {
+        return functionRegistry;
+    }
+    [[nodiscard]] std::shared_ptr<inspect::JsCallRegistry> inspectedJsCalls() const {
+        return jsCalls ? jsCalls->registry() : nullptr;
+    }
+
+    /// The browsers connected now, in the order of their identifiers, as the inspectors show them; `caller` is the one that asks.
+    [[nodiscard]] std::vector<inspect::BrowserInfo> inspectedBrowsers(const UI& caller) const {
+        return inspectedBrowsers(&caller);
+    }
+    /// The same when native code asks (`caller` null): no browser is the caller.
+    [[nodiscard]] std::vector<inspect::BrowserInfo> inspectedBrowsers(const UI* caller) const {
+        struct Seen {
+            inspect::BrowserInfo                   info;
+            std::shared_ptr<WebLink<Net, Policy>>  link;
+            std::shared_ptr<detail::DeferredCalls> calls;
+        };
+        std::vector<Seen> seen;
+        {
+            std::scoped_lock lock{linksMutex};
+            seen.reserve(webLinks.size());
+            for (const auto& [id, connection] : webLinks) {
+                inspect::BrowserInfo info;
+                info.id           = id;
+                info.embeddedView = !connection.closed && connection.viewAssociated;
+                info.localClient  = !connection.closed && (connection.viewAssociated || (trustLoopbackClients && connection.loopbackPeer));
+                info.started      = connection.stage == Connection::Stage::started;
+                info.closed       = connection.closed;
+                info.caller       = caller != nullptr && *caller == UI{const_cast<BasicWF&>(*this), id, connection.generation};
+                info.path         = connection.path;
+                info.space        = connection.space ? connection.space->path : std::string{};
+                seen.push_back({std::move(info), connection.link, connection.deferredCalls});
+            }
+        }
+        // Outside linksMutex: each count takes the lock of what it counts.
+        std::vector<inspect::BrowserInfo> browsers;
+        browsers.reserve(seen.size());
+        for (auto& [info, link, calls] : seen) {
+            if (link) {
+                info.pendingWrites  = link->pendingWrites();
+                info.pendingResults = link->pendingResultCount();
+            }
+            info.pendingCalls = calls ? calls->pending() : 0;
+            browsers.push_back(std::move(info));
+        }
+        return browsers;
+    }
+
+    /// The tasks of the server's scope that have not ended: connections, bridge loops and the application's coroutines.
+    [[nodiscard]] std::size_t inspectedTasks() const noexcept {
+        return httpServer.taskScope().activeTasks();
+    }
+
     // The constructor has already bound and listened; this thread services the queued I/O.
     // Launch server only once or restart if previous thread ended
     void startServerThread() {
@@ -1514,6 +2007,97 @@ private:
             serverThread.join();
     }
 
+    /// forEachUI, restricted to the browsers of the space `only` when it is given.
+    template <typename Function>
+    void forEachUIIn(const SpaceState* only, Function&& function) {
+        std::vector<UI> started;
+        {
+            std::scoped_lock lock{linksMutex};
+            for (const auto& [id, connection] : webLinks)
+                if (!connection.closed && connection.stage == Connection::Stage::started && (!only || connection.space.get() == only))
+                    started.emplace_back(*this, id, connection.generation);
+        }
+        for (const auto& ui : started)
+            std::invoke(function, ui);
+    }
+
+    [[nodiscard]] std::size_t browsersIn(const SpaceState* space) const {
+        std::scoped_lock lock{linksMutex};
+        return static_cast<std::size_t>(std::ranges::count_if(webLinks, [space](const auto& entry) {
+            return !entry.second.closed && entry.second.space.get() == space;
+        }));
+    }
+
+    /// Registers the space `segment` of the family `prefix` (BasicSpace's constructor).
+    std::shared_ptr<SpaceState> attachSpace(std::string_view prefix, std::string_view segment) {
+        if (!detail::validSpaceSegment(segment))
+            throw std::invalid_argument("'" + std::string(segment)
+                                        + "' cannot name a space: it is empty or '.', or holds '..', '/', '\\' or a control character");
+        std::scoped_lock lock{spaceRegistry->mutex};
+        if (std::ranges::find(spaceRegistry->families, prefix) == spaceRegistry->families.end())
+            throw std::invalid_argument("No family of spaces was declared with the prefix '" + std::string(prefix) + "': call spaces() first");
+        auto path = std::string(prefix) + std::string(segment) + "/";
+        if (spaceRegistry->spaces.contains(path))
+            throw std::logic_error("The space '" + path + "' exists already");
+        auto state = std::make_shared<SpaceState>(path, std::string(segment));
+        spaceRegistry->spaces.emplace(std::move(path), state);
+        return state;
+    }
+
+    /// Closes the pages of a space being destroyed, already removed from the registry, and releases what it registered.
+    /// Its pages are cut at once (no call reaches a function any more, no broadcast reaches them); their connections are
+    /// released on the server context, where the application's closed handlers are told.
+    void detachSpace(const std::shared_ptr<SpaceState>& space) {
+        std::vector<std::pair<WebLinkId, WebLinkGeneration>> pages;
+        std::vector<std::shared_ptr<WebLink<Net, Policy>>>   links;
+        {
+            std::scoped_lock lock{linksMutex};
+            space->alive = false;
+            for (auto& [id, connection] : webLinks)
+                if (connection.space == space && !connection.closed) {
+                    connection.closed = true;
+                    connection.deferred.clear();
+                    pages.emplace_back(id, connection.generation);
+                    links.push_back(connection.link);
+                }
+        }
+        // Route handlers run on the server's workers, not on this thread: the space waits for those running, and none starts.
+        space->routeGuard->retire();
+        space->release();
+        for (const auto& link : links)
+            link->stop();  // a stopped link reports no closure: closeSpacePages does what the closed event would
+        if (!pages.empty())
+            static_cast<void>(httpServer.startTask(closeSpacePages(std::move(pages))));  // refused during shutdown, which releases them
+    }
+
+    Task closeSpacePages(std::vector<std::pair<WebLinkId, WebLinkGeneration>> pages) {
+        for (const auto& [id, generation] : pages) {
+            std::shared_ptr<detail::DeferredCalls> stoppedCalls;
+            {
+                std::scoped_lock lock{linksMutex};
+                const auto       found = webLinks.find(id);
+                if (found == webLinks.end() || found->second.generation != generation)
+                    continue;
+                stoppedCalls = found->second.deferredCalls;
+            }
+            stoppedCalls->close();
+            readBinding->close(generation);
+            forgetInspectorSession(generation);
+            if (auto found = domDocuments.find(id); found != domDocuments.end()) {
+                found->second->close();
+                domDocuments.erase(found);
+            }
+            uiClosedSubscribers->notify(UI{*this, id, generation});
+            std::shared_ptr<WebLink<Net, Policy>> released;  // destroyed outside the lock
+            std::scoped_lock                      lock{linksMutex};
+            if (auto found = webLinks.find(id); found != webLinks.end() && found->second.generation == generation) {
+                released = std::move(found->second.link);
+                webLinks.erase(found);
+            }
+        }
+        co_return;
+    }
+
     // A released link is destroyed outside the lock, by its last owner: a call on another thread may still use it.
     Task releaseLink(WebLinkId id) {
         std::shared_ptr<WebLink<Net, Policy>> released;
@@ -1533,48 +2117,63 @@ private:
             document->close();
         domDocuments.clear();
         std::map<WebLinkId, Connection> released;
-        std::scoped_lock                lock{linksMutex};
-        released.swap(webLinks);
+        {
+            std::scoped_lock lock{linksMutex};
+            released.swap(webLinks);
+        }
+        // Their closure is not reported during shutdown: what the inspectors kept for them is freed here.
+        for (const auto& [id, connection] : released)
+            forgetInspectorSession(connection.generation);
+    }
+
+    /// The type-erased handler of a C++ function, as cppFunction<R, Args...> registers it.
+    template <typename R, typename... Args>
+    CppHandler makeCppHandler(auto&& function, std::shared_ptr<inspect::FunctionRecord> record = {}) {
+        if constexpr (detail::deferred_result<R>)
+            return makeDeferredHandler<R, Args...>(std::forward<decltype(function)>(function), std::move(record));
+        else if constexpr (detail::takes_caller<UI, Args...>::value)
+            return makeCallerHandler<R, Args...>(std::forward<decltype(function)>(function), std::move(record));
+        else {
+            auto callable  = detail::makeCppFunctionHandler<Policy, R, Args...>(std::forward<decltype(function)>(function));
+            auto responder = detail::makeCppFunctionResponder<Net, Policy, R>(std::move(callable), std::move(record));
+            return [responder](std::span<const std::byte> data, WebLink<Net, Policy>& link, msg::CallId callId, UI) mutable {
+                responder(data, link, callId);
+            };
+        }
     }
 
     /// A callback that returns a sender (a ResultTask<R> among them) answers when it completes, not when it returns: the
     /// call is owned by the connection (its closure stops the work and drops the late answer) and by the server scope
     /// (shutdown stops and joins it). The answer is sent on the server context.
     template <typename R, typename... Args>
-    bool registerDeferred(std::string functionName, auto&& function) {
+    CppHandler makeDeferredHandler(auto&& function, std::shared_ptr<inspect::FunctionRecord> record) {
         // Naming the value type checks the contract at registration: one value at most, one kind of value completion.
         using DeferredValue [[maybe_unused]] = detail::deferred_value_t<R>;
-        const auto start                     = [this](auto invoke, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) {
-            this->startDeferred(std::move(invoke), link, callId, caller);
+        const auto start                     = [this, record = std::move(record)](auto invoke, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) {
+            this->startDeferred(std::move(invoke), link, callId, caller, record);
         };
         if constexpr (detail::takes_caller<UI, Args...>::value) {
             auto handler = registerDeferredHandler<Args...>(std::forward<decltype(function)>(function));
-            return cppFunctions
-                .try_emplace(std::move(functionName),
-                             [start, handler](std::span<const std::byte> data, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) mutable {
-                                 start(
-                                     [&] {
-                                         return handler(data, caller);
-                                     },
-                                     link,
-                                     callId,
-                                     caller);
-                             })
-                .second;
+            return [start, handler](std::span<const std::byte> data, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) mutable {
+                start(
+                    [&] {
+                        return handler(data, caller);
+                    },
+                    link,
+                    callId,
+                    caller);
+            };
         } else {
             auto handler = detail::makeDeferredHandler<Policy, Args...>(std::forward<decltype(function)>(function));
-            return cppFunctions
-                .try_emplace(std::move(functionName),
-                             [start, handler](std::span<const std::byte> data, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) mutable {
-                                 start(
-                                     [&] {
-                                         return handler(data);
-                                     },
-                                     link,
-                                     callId,
-                                     caller);
-                             })
-                .second;
+            return [start, handler](std::span<const std::byte> data, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) mutable {
+                start(
+                    [&] {
+                        return handler(data);
+                    },
+                    link,
+                    callId,
+                    caller);
+            };
         }
     }
 
@@ -1586,7 +2185,7 @@ private:
     /// Claims the call identifier, then calls the callback and hands the sender it returned to a task that answers when it
     /// completes. The claim comes first: a call refused as a duplicate, or on a closed connection, never runs the callback.
     template <typename Invoke>
-    void startDeferred(Invoke invoke, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) {
+    void startDeferred(Invoke invoke, WebLink<Net, Policy>& link, msg::CallId callId, UI caller, const std::shared_ptr<inspect::FunctionRecord>& record) {
         const auto [calls, generation] = deferredCallsOf(caller);
         const auto key                 = calls ? calls->reserve(callId) : 0;
         if (key == 0) {
@@ -1594,21 +2193,26 @@ private:
             // reception drops such a call before it gets here, and this claim is the last guard.
             return;
         }
+        // The call is counted now and timed until its answer: the measure goes with the task that answers.
+        // It holds the record, not the registration: a space that releases the function meanwhile unlists it at once.
+        inspect::CallMeasure                                   measure{record ? record->keep() : nullptr};
         std::optional<std::remove_cvref_t<decltype(invoke())>> sender;
         try {
             sender.emplace(invoke());
         } catch (const std::exception& error) {
+            measure.failed(error.what());
             calls->finish(callId, key);
             if (callId != 0)
                 link.sendFrame(detail::makeFailureFrame<Net, Policy>(callId, error));
             return;
         } catch (...) {
+            measure.failed("Unknown C++ exception");
             calls->finish(callId, key);
             if (callId != 0)
                 link.sendFrame(detail::makeFailureFrame<Net, Policy>(callId, std::runtime_error{"Unknown C++ exception"}));
             return;
         }
-        const auto handle = spawn(respondLater(caller, generation, calls, callId, key, std::move(*sender)));
+        const auto handle = spawn(respondLater(caller, generation, calls, callId, key, std::move(*sender), std::move(measure)));
         if (handle.stopRequested()) {
             // The server refused the task (it is shutting down): it never runs, so nothing would release the identifier.
             calls->finish(callId, key);
@@ -1641,8 +2245,13 @@ private:
     /// completed stopped by something other than this call's own stop request. When that request was made (the
     /// connection closed, the application is stopping) nothing is sent: nobody is left to read it.
     template <typename Sender>
-    Task
-    respondLater(UI caller, WebLinkGeneration generation, std::shared_ptr<detail::DeferredCalls> calls, msg::CallId callId, std::uint64_t key, Sender sender) {
+    Task respondLater(UI                                     caller,
+                      WebLinkGeneration                      generation,
+                      std::shared_ptr<detail::DeferredCalls> calls,
+                      msg::CallId                            callId,
+                      std::uint64_t                          key,
+                      Sender                                 sender,
+                      inspect::CallMeasure                   measure) {
         struct Finish {
             detail::DeferredCalls& calls;
             msg::CallId            callId;
@@ -1662,14 +2271,20 @@ private:
                 if constexpr (sizeof...(values) == 0)
                     return detail::makeVoidFrame<Net, Policy>(callId);
                 else
-                    return detail::makeValueFrame<Net, Policy>(callId, values...);
+                    // A value that cannot be encoded throws here: the call then fails as its callback's exception would,
+                    // and is counted so, as on the path of a callback that answers at once.
+                    return detail::encodeValueFrame<Net, Policy>(callId, values...);
             });
             answer.emplace(co_await std::move(framed));
         } catch (const std::exception& error) {
+            // A call stopped by its browser's disconnection or by the shutdown is a failure too: it gave no result.
+            measure.failed(error.what());
             answer.emplace(detail::makeFailureFrame<Net, Policy>(callId, error));
         } catch (...) {
+            measure.failed("Unknown C++ exception");
             answer.emplace(detail::makeFailureFrame<Net, Policy>(callId, std::runtime_error{"Unknown C++ exception"}));
         }
+        measure = {};  // the call ends with its answer, not with this task
         if (token.stop_requested() || callId == 0)
             co_return;
         if (const auto link = findLink(caller.id(), generation))
@@ -1677,37 +2292,40 @@ private:
     }
 
     template <typename R, typename Caller, typename... Args>
-    bool registerWithCaller(std::string functionName, auto&& function) {
+    CppHandler makeCallerHandler(auto&& function, std::shared_ptr<inspect::FunctionRecord> record) {
         auto adapted   = detail::adaptCaller<Caller>(std::forward<decltype(function)>(function));
         auto callable  = detail::makeCppFunctionHandler<Policy, R, Args...>(std::move(adapted));
-        auto responder = detail::makeCppFunctionResponder<Net, Policy, R>(std::move(callable));
-        return cppFunctions
-            .try_emplace(std::move(functionName),
-                         [responder](std::span<const std::byte> data, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) mutable {
-                             responder(data, link, callId, caller);
-                         })
-            .second;
+        auto responder = detail::makeCppFunctionResponder<Net, Policy, R>(std::move(callable), std::move(record));
+        return [responder](std::span<const std::byte> data, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) mutable {
+            responder(data, link, callId, caller);
+        };
     }
 
     // Before the server: the routes' handlers use it, and the server drains them before it is destroyed.
-    std::shared_ptr<ReadBinding>          readBinding;
-    http::Server<Net, Filesystem, Policy> httpServer;
-    http::RouteTable::Registration        bindRoute;
-    std::string                           httpAddress;
-    std::string                           httpPort;
-    std::filesystem::path                 httpDocRoot;
-    ContentPolicy                         contentPolicy;
-    WindowOptions                         windowOptions;
-    const std::string                     viewSecret = detail::newViewSecret();  // this launch's proof of an embedded view
-    const bool                            trustLoopbackClients;
-    const bool                            ptyPagesAllowed;
-    bool                                  developerEnvironment = false;
-    std::atomic<bool>                     launched{false};     // start() was called
-    std::atomic<std::thread::id>          showThread{};        // the thread inside this application's Frontend::open(), if any
-    std::atomic<std::uint64_t>            showEpoch{0};        // odd while show() runs its frontend, changes at each entry and exit
-    std::atomic<bool>                     showRunning{false};  // a show() of this application is in progress
-    std::atomic<bool>                     shown{false};        // show() was called, whether or not its server still runs
-    mutable std::mutex                    linksMutex;          // guards webLinks, read from any thread
+    std::shared_ptr<ReadBinding>            readBinding;
+    http::Server<Net, Filesystem, Policy>   httpServer;
+    http::RouteTable::Registration          bindRoute;
+    std::string                             httpAddress;
+    std::string                             httpPort;
+    std::filesystem::path                   httpDocRoot;
+    ContentPolicy                           contentPolicy;
+    WindowOptions                           windowOptions;
+    const std::string                       viewSecret = detail::newViewSecret();  // this launch's proof of an embedded view
+    const bool                              trustLoopbackClients;
+    const bool                              ptyPagesAllowed;
+    bool                                    developerEnvironment = false;
+    mutable std::mutex                      watchRegistryMutex;
+    std::shared_ptr<inspect::WatchRegistry> watchRegistry;  // set once by enableInspectors(), read by watch() from any thread
+    // What cppFunction registered (ADR-027, section 7); shared with the records' owners, which may outlive a registration.
+    std::shared_ptr<inspect::FunctionRegistry> functionRegistry = std::make_shared<inspect::FunctionRegistry>();
+    // The counters of the calls to JavaScript, empty until enableInspectors(); null in a distribution build. Never replaced.
+    const std::shared_ptr<inspect::JsCallSource> jsCalls = inspect::introspection ? std::make_shared<inspect::JsCallSource>() : nullptr;
+    std::atomic<bool>                            launched{false};     // start() was called
+    std::atomic<std::thread::id>                 showThread{};        // the thread inside this application's Frontend::open(), if any
+    std::atomic<std::uint64_t>                   showEpoch{0};        // odd while show() runs its frontend, changes at each entry and exit
+    std::atomic<bool>                            showRunning{false};  // a show() of this application is in progress
+    std::atomic<bool>                            shown{false};        // show() was called, whether or not its server still runs
+    mutable std::mutex                           linksMutex;          // guards webLinks, read from any thread
     struct Connection {
         std::shared_ptr<WebLink<Net, Policy>> link;
         WebLinkGeneration                     generation;
@@ -1719,14 +2337,17 @@ private:
         bool                                    viewAssociated = false;      // presented the launch secret of an embedded view
         bool                                    loopbackPeer   = false;      // peer address was the loopback (read only with trustLoopbackClients)
         std::shared_ptr<detail::DeferredCalls>  deferredCalls  = std::make_shared<detail::DeferredCalls>();  // calls a callback answers later
+        std::shared_ptr<SpaceState>             space{};  // the space the page was loaded in; null outside the spaces
+        std::string                             path{};   // the path of the upgrade, within the space (UI::path)
     };
-    std::map<WebLinkId, Connection>            webLinks;
-    WebLinkId                                  idsCounter{0};
-    WebLinkGeneration                          generationCounter{0};  // guarded by linksMutex; the first connection is 1
-    std::function<void(UI)>                    uiStartedHandler;
-    std::shared_ptr<detail::UISubscribers<UI>> uiSubscribers       = std::make_shared<detail::UISubscribers<UI>>();
-    std::shared_ptr<detail::UISubscribers<UI>> uiClosedSubscribers = std::make_shared<detail::UISubscribers<UI>>();
-    std::map<std::string, std::function<void(std::span<const std::byte>, WebLink<Net, Policy>&, msg::CallId, UI)>, std::less<>> cppFunctions;
+    std::map<WebLinkId, Connection>                webLinks;
+    WebLinkId                                      idsCounter{0};
+    WebLinkGeneration                              generationCounter{0};  // guarded by linksMutex; the first connection is 1
+    std::function<void(UI)>                        uiStartedHandler;
+    std::shared_ptr<detail::UISubscribers<UI>>     uiSubscribers       = std::make_shared<detail::UISubscribers<UI>>();
+    std::shared_ptr<detail::UISubscribers<UI>>     uiClosedSubscribers = std::make_shared<detail::UISubscribers<UI>>();
+    std::map<std::string, CppHandler, std::less<>> cppFunctions;
+    std::shared_ptr<SpaceRegistryType>             spaceRegistry = std::make_shared<SpaceRegistryType>();
     // Keyed by identifier alone: a document is closed and erased on its connection's closed event, before the link is
     // released and its identifier can be reused, so two connections never share an entry.
     std::map<WebLinkId, std::shared_ptr<dom::detail::State>> domDocuments;
@@ -1831,10 +2452,12 @@ private:
             case WebLinkEvent::Code::linked: {
                 std::optional<WebLinkGeneration> bindKey;
                 bool                             local = false;
+                std::shared_ptr<SpaceState>      space;
                 {
                     std::scoped_lock lock{linksMutex};
                     if (auto found = webLinks.find(event.webLinkId); found != webLinks.end()) {
                         found->second.stage = Connection::Stage::starting;
+                        space               = found->second.space;
                         // Raised once, never lowered: the secret is judged at the single handshake WebLink dispatches.
                         found->second.viewAssociated = found->second.viewAssociated || detail::viewSecretMatches(viewSecret, event.text);
                         bindKey                      = found->second.generation;
@@ -1861,6 +2484,14 @@ private:
                 if (uiStartedHandler)
                     uiStartedHandler(ui);
                 uiSubscribers->notify(ui);
+                if (space && space->alive) {
+                    if (const auto handler = space->onStarted())
+                        (*handler)(ui);  // the handler that was set, not a copy: its state persists
+                    // A handler may destroy the space: the space's handlers that follow it are then not called.
+                    space->started->notifyWhile(ui, [&space] {
+                        return space->alive.load();
+                    });
+                }
                 break;
             }
             case WebLinkEvent::Code::closed: {
@@ -1869,9 +2500,14 @@ private:
                     break;
                 std::optional<WebLinkGeneration>       closedGeneration;
                 std::shared_ptr<detail::DeferredCalls> stoppedCalls;
+                std::shared_ptr<SpaceState>            space;
+                bool                                   spaceEmptied = false;
                 {
                     std::scoped_lock lock{linksMutex};
                     if (auto found = webLinks.find(event.webLinkId); found != webLinks.end()) {
+                        space = found->second.space;
+                        if (space && !found->second.closed)
+                            spaceEmptied = --space->pages == 0 && space->alive;
                         found->second.closed = true;
                         found->second.deferred.clear();
                         closedGeneration = found->second.generation;
@@ -1885,11 +2521,23 @@ private:
                 // Outside linksMutex: dropping the grants destroys their contexts, whose destructors may use the application.
                 if (closedGeneration)
                     readBinding->close(*closedGeneration);  // its read URLs stop working at once
+                if (closedGeneration)
+                    forgetInspectorSession(*closedGeneration);
                 if (auto found = domDocuments.find(event.webLinkId); found != domDocuments.end()) {
                     found->second->close();
                     domDocuments.erase(found);
                 }
-                uiClosedSubscribers->notify(uiOf(event.webLinkId));
+                const auto ui = uiOf(event.webLinkId);
+                if (space)
+                    space->closed->notifyWhile(ui, [&space] {
+                        return space->alive.load();
+                    });
+                uiClosedSubscribers->notify(ui);
+                if (spaceEmptied && space->alive) {
+                    // The handler may destroy the space: it runs on a copy, and the state is kept by `space`.
+                    if (const auto handler = space->onLastClosed())
+                        (*handler)();
+                }
                 // The link is running this handler: it is released afterwards, by a task on the server context.
                 // During shutdown the task is refused and the link goes with the application.
                 static_cast<void>(httpServer.startTask(releaseLink(event.webLinkId)));
@@ -1897,9 +2545,19 @@ private:
             }
             case WebLinkEvent::Code::cppFunctionCalled: {
                 // Links are registered before they read, and released after their closure: the caller is registered.
-                const auto [link, generation] = linkAndGeneration(event.webLinkId);
-                if (!link)
-                    break;
+                std::shared_ptr<WebLink<Net, Policy>> link;
+                WebLinkGeneration                     generation{0};
+                std::shared_ptr<SpaceState>           space;
+                {
+                    std::scoped_lock lock{linksMutex};
+                    const auto       found = webLinks.find(event.webLinkId);
+                    // A page of a destroyed space is closed before its link is released: its calls reach nothing.
+                    if (found == webLinks.end() || found->second.closed)
+                        break;
+                    link       = found->second.link;
+                    generation = found->second.generation;
+                    space      = found->second.space;
+                }
                 // A browser that reuses the identifier of a call a callback has not answered yet breaks the protocol (its own
                 // calls never do). Whatever the function, no second call and no answer with that identifier: an answer could
                 // settle the first call's Promise, and the first call's own answer a later call that reuses the identifier.
@@ -1914,7 +2572,10 @@ private:
                     link->sendError(event.callId, "DOM API requires Net::ResumeAfter");
                     break;
                 }
-                if (auto function = cppFunctions.find(event.text); function != cppFunctions.end())
+                // The space's own functions first, then the application's, which every space sees.
+                if (const auto own = space ? space->function(event.text) : nullptr)
+                    (*own)(event.data, *link, event.callId, UI{*this, event.webLinkId, generation});
+                else if (auto function = cppFunctions.find(event.text); function != cppFunctions.end())
                     function->second(event.data, *link, event.callId, UI{*this, event.webLinkId, generation});
                 else
                     detail::rejectWithBridgeCode<Net, Policy>(*link, event.callId, bridge_code::notFound, "C++ function '" + event.text + "' was not found");
@@ -1979,3 +2640,5 @@ using EmbeddedWebFront = WebFrontWithFrontend<detail::EmbeddedFrontendType>;
 
 // Optional templates instantiate only when the developer/native facade is selected.
 #include "DeveloperApp.hpp"
+// Spaces use the callable traits above; BasicWF only names BasicSpace.
+#include "Space.hpp"

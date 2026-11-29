@@ -215,9 +215,11 @@
 
     class WebFrontBridge {
         /// The WebSocket address of the page that serves this script: wss:// on an https:// page, where a browser blocks ws://
-        /// as mixed content.
+        /// as mixed content. Its path is the page's directory, which tells the server the space of a page loaded under one
+        /// (BasicWF::spaces: a page of /s/abc/ connects to ws://host/s/abc/); the server ignores it otherwise.
         static defaultUrl(location = global.location) {
-            return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}`;
+            const path = typeof location.pathname === "string" ? location.pathname.slice(0, location.pathname.lastIndexOf("/") + 1) : "";
+            return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${path}`;
         }
 
         /// The largest message the C++ side accepts by default (http::defaultMaxMessageSize): a policy with another
@@ -232,6 +234,12 @@
             this.littleEndian = false;
             this.nextCallId = 1;
             this.pendingCalls = new Map();
+            /// What an inspector of the developer environment installs to follow this bridge, null otherwise: its
+            /// `call(name, resolve, reject)` returns the pair that settles a call to C++ in its place, and its `jsCall(name)`
+            /// is told each JavaScript function that C++ calls. Without one the bridge records nothing.
+            this.probe = null;
+            /// Why `ready` was rejected, null otherwise.
+            this.readyError = null;
             this.readySettled = false;
             this.readyPromise = new Promise((resolve, reject) => {
                 this.resolveReady = resolve;
@@ -312,6 +320,7 @@
         settleReadyRejected(error) {
             if (this.readySettled || this.state === "linked") return;
             this.readySettled = true;
+            this.readyError = error;
             this.rejectReady(error);
         }
 
@@ -395,6 +404,7 @@
             const [parameters, parameterBytes] = this.decodeParameters(count - 1, payload, nameBytes);
             if (nameBytes + parameterBytes !== payloadSize)
                 throw new Error("Function call contains trailing payload data");
+            this.probe?.jsCall(names[0]);
             let execution;
             try {
                 execution = this.executeFunction(names[0], parameters);
@@ -643,6 +653,8 @@
 
         callCppFunction(name, args) {
             return new Promise((resolve, reject) => {
+                if (this.probe)
+                    [resolve, reject] = this.probe.call(name, resolve, reject);
                 let callId = 0;
                 try {
                     if (this.state !== "linked")
@@ -662,7 +674,7 @@
                     let cursor = 8;
                     for (const value of values)
                         cursor += this.encodeParameter(value, view, cursor);
-                    this.pendingCalls.set(callId, {resolve, reject});
+                    this.pendingCalls.set(callId, {resolve, reject, name});
                     this.socket.send(buffer);
                 } catch (error) {
                     if (callId !== 0)

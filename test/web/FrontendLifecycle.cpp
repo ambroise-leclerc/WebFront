@@ -10,10 +10,12 @@
 #include "../driver/TestFrontend.hpp"
 #include <webfront/system/NativeFS.hpp>
 #include <webfront/UIThread.hpp>
+#include <webfront/utils/Json.hpp>
 #include <webfront/WebFront.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -25,8 +27,10 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef WEBFRONT_TEST_FRONTEND
@@ -34,8 +38,28 @@
 #endif
 
 namespace {
+// Counts the files the server was asked for and serves none of them: a window that did not connect tells whether its page
+// was requested at all (#716).
+class RequestLog {
+    static inline std::mutex                      mutex;
+    static inline std::map<std::string, unsigned> requests;
+
+public:
+    explicit RequestLog(const std::filesystem::path&) { }
+    std::optional<webfront::fs::File> open(const std::filesystem::path& file) {
+        std::lock_guard lock{mutex};
+        ++requests[file.filename().generic_string()];
+        return std::nullopt;
+    }
+    static unsigned count(const std::string& file) {
+        std::lock_guard lock{mutex};
+        const auto      found = requests.find(file);
+        return found == requests.end() ? 0 : found->second;
+    }
+};
+
 using Frontend = WEBFRONT_TEST_FRONTEND;
-using TestFS   = webfront::fs::Multi<webfront::fs::IndexFS, webfront::fs::NativeDebugFS>;
+using TestFS   = webfront::fs::Multi<RequestLog, webfront::fs::IndexFS, webfront::fs::NativeDebugFS>;
 using App      = webfront::BasicWFWithFrontend<webfront::NetProvider, TestFS, webfront::testdriver::TestFrontend<Frontend>>;
 static_assert(Frontend::action == webfront::frontend::Action::closeServerAfterOpen);
 
@@ -456,17 +480,24 @@ int expectNavigationFailure() {
 }
 
 // Report the engine's actual cancellation to the surviving document. Chromium does not
-// consistently expose embedder cancellation through the JavaScript Navigation API.
-constexpr auto cancellationScript = "globalThis.dispatchEvent(new Event('webfront-policy-cancelled'))";
+// consistently expose embedder cancellation through the JavaScript Navigation API. The frontends that do not name the
+// cancelled URL use it; a build with CEF alone does not.
+[[maybe_unused]] constexpr auto cancellationScript = "globalThis.dispatchEvent(new Event('webfront-policy-cancelled'))";
 
 #ifdef WEBFRONT_EMBED_CEF
+// CEF names the navigation it cancelled: the page counts only the one it started, and reports any other one (#731), such as
+// a navigation of the main frame to a page outside the allow-list that the engine starts by itself on a loaded machine.
+inline std::string cancellationScriptFor(const std::string& url) {
+    return "globalThis.dispatchEvent(new CustomEvent('webfront-policy-cancelled', {detail: " + webfront::json::quote(url) + "}))";
+}
+
 class PolicyLifecycleClient : public webfront::cef::SimpleCEFClient {
 public:
     using SimpleCEFClient::SimpleCEFClient;
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, CefRefPtr<CefRequest> request, bool gesture, bool redirect) override {
         const bool cancelled = SimpleCEFClient::OnBeforeBrowse(browser, frame, request, gesture, redirect);
         if (cancelled && frame->IsMain())
-            frame->ExecuteJavaScript(cancellationScript, frame->GetURL(), 0);
+            reportCancellation(frame, request->GetURL().ToString(), redirect ? "a redirect" : "a navigation");
         return cancelled;
     }
     bool OnOpenURLFromTab(CefRefPtr<CefBrowser>         browser,
@@ -476,8 +507,14 @@ public:
                           bool                          gesture) override {
         const bool cancelled = SimpleCEFClient::OnOpenURLFromTab(browser, frame, target, disposition, gesture);
         if (cancelled && disposition == CEF_WOD_CURRENT_TAB && frame && frame->IsMain())
-            frame->ExecuteJavaScript(cancellationScript, frame->GetURL(), 0);
+            reportCancellation(frame, target.ToString(), "an opening in the current tab");
         return cancelled;
+    }
+
+private:
+    static void reportCancellation(CefRefPtr<CefFrame> frame, const std::string& url, std::string_view kind) {
+        std::cerr << "The content policy cancelled " << kind << " of the main frame to " << url << " (from " << frame->GetURL().ToString() << ")" << std::endl;
+        frame->ExecuteJavaScript(cancellationScriptFor(url), frame->GetURL(), 0);
     }
 };
 #endif
@@ -575,6 +612,11 @@ int checkContentPolicy(bool allowNavigation) {
     app.cppFunction("policyNavigated", [&] {
         lifecycleStage = LifecycleStage::pageCompleted;
         navigated      = true;
+    });
+    // A cancellation that the page did not provoke is not the outcome of the case: it is logged, and the page keeps waiting
+    // for the navigation it started (#731).
+    app.cppFunction("policyOtherCancellation", [](std::string url, std::string target) {
+        std::cerr << "The page ignored the cancellation of a navigation to " << url << ", which is not its own to " << target << std::endl;
     });
     app.show("content-policy.html");
     lifecycleStage = LifecycleStage::windowClosed;
@@ -755,6 +797,14 @@ public:
         std::lock_guard lock{mutex};
         return connections;
     }
+    /// The names of the windows whose page announced itself.
+    std::string readyNames() {
+        std::lock_guard lock{mutex};
+        std::string     names;
+        for (const auto& [name, ui] : windows)
+            names += (names.empty() ? "" : ", ") + name;
+        return names.empty() ? "none" : names;
+    }
     App::UI window(const std::string& name) {
         std::lock_guard lock{mutex};
         return windows.at(name);
@@ -806,7 +856,17 @@ public:
     }
 };
 
+// The milestones of each window's start (WEBFRONT_STARTUP_TRACE), on standard error: CTest keeps them with a failure.
+void traceStartup() {
+#if defined(_WIN32)
+    _putenv_s("WEBFRONT_STARTUP_TRACE", "1");  // also sets the process environment block, which WebView2's trace reads
+#else
+    setenv("WEBFRONT_STARTUP_TRACE", "1", 1);
+#endif
+}
+
 int checkSecondWindow() {
+    traceStartup();
     App app(webfront::WebFrontConfig{.documentRoot = std::filesystem::current_path()});
     lifecycleStage         = LifecycleStage::startingInstrumented;
     bool refusedBeforeShow = false;
@@ -821,8 +881,9 @@ int checkSecondWindow() {
         throw std::runtime_error("A close request of a window was accepted before show()");
     SecondWindows windows;
     windows.setup(app);
-    std::string failure;
-    std::thread host([&] {
+    std::string       failure;
+    std::atomic<bool> earlyOpened = false;
+    std::thread       host([&] {
         try {
             const auto check = [&](bool condition, const char* message) {
                 if (!condition)
@@ -835,6 +896,7 @@ int checkSecondWindow() {
                 for (int attempt = 0; attempt < 2000 && !executor.available(); ++attempt)
                     std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 app.openSecondaryWindow(earlyPage);
+                earlyOpened = true;
             }
             check(windows.ready("main"), "The first window did not connect");
             if constexpr (!App::supportsSecondaryWindow) {
@@ -846,7 +908,13 @@ int checkSecondWindow() {
                 }
                 check(refused, "A frontend without a second window did not refuse the call");
             } else {
-                check(windows.ready("early"), "The window opened as the first one started did not connect");
+                // What a failure tells apart (#716): a window never opened, a page never requested from the server, a page
+                // whose WebSocket never connected, a connection whose page never announced itself.
+                if (!windows.ready("early"))
+                    throw std::runtime_error(
+                        "The window opened as the first one started did not connect (window opened: " + std::string(earlyOpened ? "yes" : "no")
+                        + "; requests of second-window.html: " + std::to_string(RequestLog::count("second-window.html")) + " of 2; WebSocket connections: "
+                        + std::to_string(windows.connectionCount()) + " of 2; pages announced: " + windows.readyNames() + ")");
                 check(app.requestClose(earlyPage), "The close request of the early window was refused");
                 for (int attempt = 0; attempt < 200 && app.requestClose(earlyPage); ++attempt)
                     std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -955,6 +1023,113 @@ int checkSecondWindow() {
             throw std::runtime_error("A second window was accepted after show() returned");
     }
     return 0;
+}
+
+// What may still hold the view of a closed secondary window when the frontend releases it (#702): under WKWebView, a
+// reference the test takes, as the system may take one (an autorelease pool, an animation, a pending transaction). The
+// window's page must end all the same, when the window closes and not when the last reference goes.
+class LingeringView {
+#if defined(WEBFRONT_EMBED_WKWEBVIEW) && defined(__APPLE__)
+    id view = nullptr;
+#endif
+
+public:
+    void hold([[maybe_unused]] App& app, [[maybe_unused]] const std::string& page) {
+#if defined(WEBFRONT_EMBED_WKWEBVIEW) && defined(__APPLE__)
+        if constexpr (std::same_as<Frontend, webfront::frontend::WKWebViewFrontend>) {
+            namespace wk = webfront::frontend::detail::wkwebview;
+            webfront::frontend::invokeOnUIThread(app.uiExecutor(), [&] {
+                const auto& secondary = wk::Windows::instance().secondary;
+                const auto  found     = secondary.find(page);
+                if (found == secondary.end())
+                    throw std::runtime_error("The secondary window to hold is not open");
+                view = wk::send(found->second->view, "retain");
+            });
+        }
+#endif
+    }
+    void release([[maybe_unused]] App& app) {
+#if defined(WEBFRONT_EMBED_WKWEBVIEW) && defined(__APPLE__)
+        if (view)
+            webfront::frontend::invokeOnUIThread(app.uiExecutor(), [&] {
+                webfront::frontend::detail::wkwebview::send<void>(std::exchange(view, nullptr), "release");
+            });
+#endif
+    }
+};
+
+// A closed secondary window ends its page, hence its connection, with the window (#702): opened and closed several times
+// in a row, each window disconnects within a bound far below what an engine releasing its page lazily may take (WKWebView
+// kept the closed inspector window connected for more than thirty seconds). The first window stays connected throughout.
+// Every other pass, something still holds the closed window's view (LingeringView): the page must end all the same.
+int checkSecondaryClose() {
+    if constexpr (!App::supportsSecondaryWindow) {
+        return 0;
+    } else {
+        constexpr const char* page   = "second-window.html?name=closing";
+        constexpr int         passes = 5;
+        App                   app(webfront::WebFrontConfig{.documentRoot = std::filesystem::current_path()});
+        lifecycleStage = LifecycleStage::startingInstrumented;
+        SecondWindows windows;
+        windows.setup(app);
+        std::string failure;
+        std::thread host([&] {
+            try {
+                const auto check = [&](bool condition, const std::string& message) {
+                    if (!condition)
+                        throw std::runtime_error(message);
+                };
+                // The connections the server holds, polled until `expected` or the bound.
+                const auto connections = [&](std::size_t expected, std::chrono::milliseconds bound) {
+                    const auto deadline = std::chrono::steady_clock::now() + bound;
+                    while (app.connectedBrowsers() != expected && std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    return app.connectedBrowsers();
+                };
+                check(windows.ready("main"), "The first window did not connect");
+                check(connections(1, std::chrono::seconds(5)) == 1, "The first window is not the only connection");
+                for (int pass = 1; pass <= passes; ++pass) {
+                    const auto at = " (pass " + std::to_string(pass) + " of " + std::to_string(passes) + ")";
+                    app.openSecondaryWindow(page);
+                    check(windows.ready("closing"), "The secondary window did not connect" + at);
+                    check(connections(2, std::chrono::seconds(5)) == 2, "The secondary window is not the second connection" + at);
+                    LingeringView lingering;
+                    if (pass % 2 == 0)
+                        lingering.hold(app, page);
+                    check(app.requestClose(page), "The close request of the secondary window was refused" + at);
+                    for (int attempt = 0; attempt < 200 && app.requestClose(page); ++attempt)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                    check(!app.requestClose(page), "The closed secondary window is still open" + at);
+                    const auto left = connections(1, std::chrono::seconds(3));
+                    lingering.release(app);
+                    check(left == 1, "The closed secondary window did not disconnect: " + std::to_string(left) + " connections" + at);
+                    windows.forget("closing");
+                    check(windows.window("main").template jsFunction<std::string>("windowTests.name")().get() == "main",
+                          "The first window is not usable after the secondary one closed" + at);
+                }
+                check(app.requestClose(), "The close request of the first window was refused");
+            } catch (const std::exception& error) {
+                failure = error.what();
+                app.requestClose();
+            }
+        });
+        struct Join {
+            SecondWindows& windows;
+            std::thread&   thread;
+            ~Join() {
+                windows.abandon();
+                thread.join();
+            }
+        };
+        {
+            Join join{windows, host};
+            app.show("second-window.html");
+            lifecycleStage = LifecycleStage::windowClosed;
+        }
+        if (!failure.empty())
+            throw std::runtime_error(failure);
+        return 0;
+    }
 }
 
 // The application on a thread of its own, for a frontend that allows it; the others must refuse with a diagnostic
@@ -1083,6 +1258,7 @@ int run(std::string_view mode) {
     cases.emplace("second-open", checkSecondOpen);
     cases.emplace("host-close", checkHostClose);
     cases.emplace("second-window", checkSecondWindow);
+    cases.emplace("secondary-close", checkSecondaryClose);
     cases.emplace("startup-time", checkStartupTime);
     cases.emplace(
         "host-thread",

@@ -12,6 +12,8 @@
 # "Importing a module script failed". Every case then starts from nothing.
 # FORGE replaces ENVIRONMENT with an archive whose environment.json declares the given protocol and API versions.
 if(PROFILE)
+    # The roots set below reach every program the application starts: keep the real ones first (docs/WEBKITGTK.md).
+    include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/CaptureRealXdg.cmake")
     file(REMOVE_RECURSE "${PROFILE}")
     set(ENV{WEBFRONT_TEST_CEF_PROFILE} "${PROFILE}/cef")
     set(ENV{XDG_DATA_HOME} "${PROFILE}/data")
@@ -113,8 +115,20 @@ if(EXPECT_FILE)
 endif()
 string(REPLACE "|" ";" command "${COMMAND}")
 list(APPEND arguments --)
+# Files, not pipes: a web content process that outlives the driver (a page it blocked) inherits them, and a pipe would keep
+# execute_process waiting until that process ends, which WebKit decides alone.
+if(WORK)
+    set(outputs "${WORK}")
+elseif(PROFILE)
+    set(outputs "${PROFILE}")
+else()
+    set(outputs "${CMAKE_CURRENT_BINARY_DIR}/wf-driver-output")
+endif()
+file(MAKE_DIRECTORY "${outputs}")
 execute_process(COMMAND "${DRIVER}" ${arguments} ${command}
-    RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+    RESULT_VARIABLE status OUTPUT_FILE "${outputs}/driver.out" ERROR_FILE "${outputs}/driver.err")
+file(READ "${outputs}/driver.out" output)
+file(READ "${outputs}/driver.err" errors)
 set(text "${output}${errors}")
 message(STATUS "exit status ${status}\n${text}")
 if(NOT status EQUAL EXPECT_STATUS)

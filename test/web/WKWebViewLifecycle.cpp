@@ -18,7 +18,9 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <netinet/in.h>
@@ -295,6 +297,31 @@ void hiddenSecondary() {
     require(!send<BOOL>(found->second->window, "isVisible"), "Opening the same page again showed a hidden window");
 }
 
+// A secondary window of a visible application is never suspended while inactive: closing it hides it before its view is
+// released, and an occluded window is inactive all along. Suspended, its page would not end when the view is released and
+// its connection would outlive the window (the closed inspector window of the developer journey stayed connected, #681).
+void secondaryScheduling() {
+    Object pool(send(type("NSAutoreleasePool"), "new"));
+    Object configuration(send(type("WKWebViewConfiguration"), "new"));
+    if (!send<BOOL>(send(configuration.get(), "preferences"), "respondsToSelector:", sel_registerName("setInactiveSchedulingPolicy:")))
+        return;  // macOS 13 has no policy but the default one
+    Session primary("http://127.0.0.1:0/", {.visible = webfront::testdriver::visibleWindows});
+    primary.create();
+    auto& windows   = Windows::instance();
+    windows.primary = &primary;
+    struct Clear {
+        Windows& windows;
+        ~Clear() {
+            windows.clear();
+        }
+    } clear{windows};
+    openSecondary("127.0.0.1", "0", "inspector.html", {});
+    const auto found = windows.secondary.find("inspector.html");
+    require(found != windows.secondary.end(), "The secondary window was not opened");
+    require(send<long>(send(send(found->second->view, "configuration"), "preferences"), "inactiveSchedulingPolicy") == 2L,
+            "An inactive secondary window would suspend, and its closed page keep its connection");
+}
+
 void missingResponse() {
     Object  pool(send(type("NSAutoreleasePool"), "new"));
     Session session("http://127.0.0.1:0/", {.visible = webfront::testdriver::visibleWindows});
@@ -324,6 +351,41 @@ void committedNavigation() {
     Session initial("http://127.0.0.1:9002/", {.visible = false});
     initial.rejectNavigation("initial navigation was denied by contentPolicy");
     require(initial.closed && initial.failure, "A denied initial navigation was not reported");
+}
+
+// A web content process that ends fails the session with WebKit's reason (#706): an engine crash says it is one, not a
+// failure of the page. WebKit calls the private delegate method with the reason; the public one, without, remains.
+void contentProcessTermination() {
+    Object                                               pool(send(type("NSAutoreleasePool"), "new"));
+    const std::vector<std::pair<long, std::string_view>> reasons{
+        {0,                                     "web content process terminated: it exceeded its memory limit"},
+        {1,                                        "web content process terminated: it exceeded its CPU limit"},
+        {2,                                "web content process terminated: at the request of the application"},
+        {3, "web content process terminated: it crashed, a fault of the WebKit engine rather than of the page"},
+        {9,                                                         "web content process terminated: reason 9"}
+    };
+    for (const auto& [reason, diagnostic] : reasons) {
+        Session session("http://127.0.0.1:0/", {.visible = webfront::testdriver::visibleWindows});
+        session.create();
+        require(send<BOOL>(session.delegate, "respondsToSelector:", sel_registerName("_webView:webContentProcessDidTerminateWithReason:")),
+                "The delegate does not receive WebKit's termination reason");
+        send<void>(session.delegate, "_webView:webContentProcessDidTerminateWithReason:", session.view, reason);
+        require(session.closed, "A terminated web content process did not end the session");
+        expectFailure(
+            [&] {
+                session.run();
+            },
+            diagnostic);
+    }
+    Session session("http://127.0.0.1:0/", {.visible = webfront::testdriver::visibleWindows});
+    session.create();
+    send<void>(session.delegate, "webViewWebContentProcessDidTerminate:", session.view);
+    require(session.closed, "A terminated web content process without a reason did not end the session");
+    expectFailure(
+        [&] {
+            session.run();
+        },
+        "web content process terminated");
 }
 
 void agentApplication() {
@@ -702,38 +764,40 @@ int main(int argc, char** argv) {
     try {
         checkWKWebViewHeader();
         const std::map<std::string_view, void (*)()> cases{
-            {           "repeated-show",repeatedShow                                        },
-            {             "main-thread",            mainThread},
-            {            "native-close",      nativeEarlyClose},
-            {                    "quit",                  quit},
-            {         "startup-timeout",        startupTimeout},
-            {         "redirect-policy",        redirectPolicy},
-            {                "settings",              settings},
-            {       "hidden-scheduling",      hiddenScheduling},
-            {        "hidden-secondary",       hiddenSecondary},
-            {  "translucent-background", translucentBackground},
-            {   "navigation-diagnostic",  navigationDiagnostic},
-            {        "missing-response",       missingResponse},
-            {    "committed-navigation",   committedNavigation},
-            {       "agent-application",      agentApplication},
-            {                "download",              download},
-            {             "choose-file",             chooseOne},
-            {           "cancel-choose",          chooseCancel},
-            {       "replaced-download",      replacedDownload},
-            {         "choose-in-blank",    chooseInBlankFrame},
-            {        "choose-in-srcdoc",   chooseInSrcdocFrame},
-            {   "close-with-open-panel",    closeWithOpenPanel},
-            {   "close-with-save-panel",    closeWithSavePanel},
-            {          "script-dialogs",         scriptDialogs},
-            {"close-with-script-dialog", closeWithScriptDialog},
-            { "sandboxed-script-dialog", sandboxedScriptDialog},
-            {             "load-reveal",
+            {              "repeated-show",repeatedShow                                           },
+            {                "main-thread",                mainThread},
+            {               "native-close",          nativeEarlyClose},
+            {                       "quit",                      quit},
+            {            "startup-timeout",            startupTimeout},
+            {            "redirect-policy",            redirectPolicy},
+            {                   "settings",                  settings},
+            {          "hidden-scheduling",          hiddenScheduling},
+            {           "hidden-secondary",           hiddenSecondary},
+            {       "secondary-scheduling",       secondaryScheduling},
+            {     "translucent-background",     translucentBackground},
+            {      "navigation-diagnostic",      navigationDiagnostic},
+            {           "missing-response",           missingResponse},
+            {       "committed-navigation",       committedNavigation},
+            {          "agent-application",          agentApplication},
+            {"content-process-termination", contentProcessTermination},
+            {                   "download",                  download},
+            {                "choose-file",                 chooseOne},
+            {              "cancel-choose",              chooseCancel},
+            {          "replaced-download",          replacedDownload},
+            {            "choose-in-blank",        chooseInBlankFrame},
+            {           "choose-in-srcdoc",       chooseInSrcdocFrame},
+            {      "close-with-open-panel",        closeWithOpenPanel},
+            {      "close-with-save-panel",        closeWithSavePanel},
+            {             "script-dialogs",             scriptDialogs},
+            {   "close-with-script-dialog",     closeWithScriptDialog},
+            {    "sandboxed-script-dialog",     sandboxedScriptDialog},
+            {                "load-reveal",
              [] {
              loadRevealPresentation(false);
-             }                                                },
-            {         "present-timeout",         [] {
-         loadRevealPresentation(true);
-         }            }
+             }                                                       },
+            {            "present-timeout",             [] {
+             loadRevealPresentation(true);
+             }            }
         };
         cases.at(argc == 2 ? argv[1] : "")();
         return 0;

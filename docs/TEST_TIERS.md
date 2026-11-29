@@ -29,7 +29,8 @@ share a process: `test/unit/ScenarioIsolation.cpp` restores the process-wide sta
 `tests` draws a random order and prints its seed, which `tests --rng-seed <seed>` replays.
 
 The `startup` label selects the cases `<Frontend>StartupTime-cold` and `-warm` (#611), which belong to the standard tier:
-`ctest -L startup` runs them alone, and they print the measured times with `-V`. "Cold" means fresh `HOME` and `XDG_*`
+`ctest -L startup` runs them alone, and they print the measured times with `-V`. In a parallel run they are `RUN_SERIAL`:
+CTest starts them when no other test runs, so the load of the suite is not counted as start-up time. "Cold" means fresh `HOME` and `XDG_*`
 directories (Linux: empty GStreamer registry and font cache) and, on Windows, fresh `LOCALAPPDATA` and `APPDATA`; on macOS the
 variables have little effect, so the cold case there only guarantees a new profile directory.
 
@@ -77,8 +78,8 @@ command. The window of `DeveloperBrowserIntegration` also shows, in place of its
 run with its outcome and duration, as if it had been typed. Only the `wf` subcommand is shown, never an argument, an
 option value or a path. A failed command appears as `rejected`, with its exit code when it has one, whether or not the
 spec expected the refusal. A wait is labelled `timeout (expected)` only for a time limit the spec announces and fires,
-and `cancelled (expected)` only when the spec pressed Ctrl+C; any other time limit or cancellation appears as `timeout`
-or `cancelled`. This trace comes from the specs (`test/web/developer-specs.mjs`), not from the published environment.
+and `cancelled (expected)` only when the spec interrupted the command (aborted its signal); any other time limit or
+cancellation appears as `timeout` or `cancelled`. This trace comes from the specs (`test/web/developer-specs.mjs`), not from the published environment.
 
 ## A quick local build by default
 
