@@ -81,7 +81,28 @@ concept Matcher = requires(const M& matcher, std::string_view text) {
 template <typename T>
 struct Printer;
 
+/// Whether checkEqual() compares and writes a T as a string. Strings are `const char*`, character arrays, std::string and
+/// std::string_view (and the classes derived from them); a project's own string type, convertible to std::string_view,
+/// opts in by specializing this variable to true. Another type convertible to std::string_view, such as a JSON value
+/// that converts to a string only when it holds one, is compared with `==` and written by its Printer.
+/// @code
+/// template <> inline constexpr bool webfront::bdd::isString<Name> = true;
+/// @endcode
+template <typename T>
+inline constexpr bool isString = false;
+
 namespace impl {
+
+/// Accepts a std::string or a class derived from it, never a type that only converts to one: a template parameter is
+/// deduced without conversions.
+template <typename Allocator>
+void standardString(const std::basic_string<char, std::char_traits<char>, Allocator>&);
+
+/// Whether a T is a C string, std::string or std::string_view, or a type isString<T> opts in.
+template <typename T>
+concept String = std::is_convertible_v<const T&, std::string_view>
+                 && (isString<std::remove_cv_t<T>> || std::is_same_v<std::decay_t<T>, char*> || std::is_same_v<std::decay_t<T>, const char*>
+                     || std::is_base_of_v<std::string_view, T> || requires(const T& value) { impl::standardString(value); });
 
 /// A number written by snprintf, with '.' as its decimal separator whatever the C locale a test may have changed.
 inline std::string withPoint(std::string number) {
@@ -103,7 +124,7 @@ concept Customized = requires(std::string& text, const T& value) { Printer<T>::a
 
 /// A range whose elements are not characters, iterated without <ranges>.
 template <typename T>
-concept Sequence = !std::is_convertible_v<const T&, std::string_view> && requires(const T& range) {
+concept Sequence = !String<T> && requires(const T& range) {
     range.begin() != range.end();
     *range.begin();
 };
@@ -112,7 +133,7 @@ concept Sequence = !std::is_convertible_v<const T&, std::string_view> && require
 /// template; a range whose elements are of its own type (std::filesystem::path) is not written as a range.
 template <typename T>
 inline constexpr bool printable = [] {
-    if constexpr (Customized<T> || std::is_convertible_v<const T&, std::string_view> || std::is_arithmetic_v<T> || std::is_enum_v<T>)
+    if constexpr (Customized<T> || String<T> || std::is_arithmetic_v<T> || std::is_enum_v<T>)
         return true;
     else if constexpr (Sequence<T>) {
         using Element = std::remove_cvref_t<decltype(*std::declval<const T&>().begin())>;
@@ -142,7 +163,7 @@ template <typename T>
 void append(std::string& text, const T& value) {
     if constexpr (Customized<T>)
         Printer<T>::append(text, value);
-    else if constexpr (std::is_convertible_v<const T&, std::string_view>)
+    else if constexpr (String<T>)
         text += nullString(value) ? std::string_view{"nullptr"} : std::string_view{value};
     else if constexpr (std::is_same_v<T, bool>)
         text += value ? "true" : "false";
@@ -514,12 +535,13 @@ concept PlainInteger = std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t
 
 /// Whether two values are equal: two integers are compared by value whatever their signedness, so that
 /// checkEqual(items.size(), 3) neither warns nor converts -1 to a large unsigned number, and two strings by their
-/// characters, so that two `const char*` are not compared as pointers. A null C string equals only another one.
+/// characters, so that two `const char*` are not compared as pointers. A null C string equals only another one. A type that
+/// merely converts to std::string_view is not a string (isString): it is compared with `==`.
 template <typename L, typename R>
 bool equal(const L& left, const R& right) {
     if constexpr (PlainInteger<L> && PlainInteger<R>)
         return std::cmp_equal(left, right);
-    else if constexpr (std::is_convertible_v<const L&, std::string_view> && std::is_convertible_v<const R&, std::string_view>) {
+    else if constexpr (String<L> && String<R>) {
         if (nullString(left) || nullString(right))
             return nullString(left) && nullString(right);
         return std::string_view{left} == std::string_view{right};
