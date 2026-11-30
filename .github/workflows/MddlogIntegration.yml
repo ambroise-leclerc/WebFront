@@ -18,7 +18,7 @@ jobs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
-        repository: ambroise-leclerc/mddlog
+        repository: Compliatory/mddlog
         ref: 5b43265664d83c3b7135d328f611e685792a1b02
         path: dependencies/mddlog
     - name: Setup CMake (4.3.1, within the qualified 4.0-4.3 window)
@@ -93,7 +93,7 @@ jobs:
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
-        repository: ambroise-leclerc/mddlog
+        repository: Compliatory/mddlog
         ref: 5b43265664d83c3b7135d328f611e685792a1b02
         path: dependencies/mddlog
     - name: Setup CMake (4.3.1, within the qualified 4.0-4.3 window)
