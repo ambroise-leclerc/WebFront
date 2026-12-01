@@ -299,7 +299,8 @@ struct Opaque {
     int  value;
     bool operator==(const Opaque&) const = default;
 };
-// A value that converts to any string type but throws unless it holds a string, as nlohmann::json does with MSVC (#739).
+// A value with a templated implicit conversion to std::string_view that throws unless it holds a string, as nlohmann::json
+// does with MSVC (#739).
 struct Json {
     bool        holdsString;
     std::string text;
