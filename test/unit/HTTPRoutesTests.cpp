@@ -1102,6 +1102,76 @@ const Scenario handlerMay{"A handler may answer 405 with a body of its own", [] 
                               });
                           }};
 
+const Scenario routeRedirects{"A route redirects with the status line, Location and caching of its status (#741)", [] {
+                                  Fixture fixture;
+                                  Router  server("127.0.0.1", "0");
+                                  given("a route answering 303 See Other", [&] {
+                                      auto       route    = server.addRoute("/new/", [](const RouteRequest&) {
+                                          return redirectReply(Response::seeOther, "/s/abc/");
+                                      });
+                                      const auto response = fixture.answer(get("/new/"));
+                                      then("the browser gets the status with its reason, the location and no body", [&] {
+                                          require(response.starts_with("HTTP/1.1 303 See Other\r\n"));
+                                          require(contains(response, "Location: /s/abc/\r\n"));
+                                          require(contains(response, "Cache-Control: no-store\r\n"));
+                                          require(contains(response, "Content-Length: 0\r\n"));
+                                          require(response.ends_with("\r\n\r\n"));
+                                      });
+                                  });
+                                  given("a route answering 308 Permanent Redirect to HEAD", [&] {
+                                      auto       route    = server.addRoute("/old/", [](const RouteRequest&) {
+                                          return redirectReply(Response::permanentRedirect, "https://example.org/new/");
+                                      });
+                                      const auto response = fixture.answer(get("/old/", "HEAD"));
+                                      then("a permanent redirection may be cached", [&] {
+                                          require(response.starts_with("HTTP/1.1 308 Permanent Redirect\r\n"));
+                                          require(contains(response, "Location: https://example.org/new/\r\n"));
+                                          require(!contains(response, "Cache-Control"));
+                                      });
+                                  });
+                              }};
+
+const Scenario redirectStatuses{"Each redirection status has its reason phrase and its caching (#741)", [] {
+                                    struct Expected {
+                                        Response::StatusCode status;
+                                        std::string_view     line;
+                                        bool                 cached;
+                                    };
+                                    for (const auto& [status, line, cached] : {
+                                             Expected{ Response::movedPermanently,  "301 Moved Permanently",  true},
+                                             Expected{            Response::found,              "302 Found", false},
+                                             Expected{         Response::seeOther,          "303 See Other", false},
+                                             Expected{Response::temporaryRedirect, "307 Temporary Redirect", false},
+                                             Expected{Response::permanentRedirect, "308 Permanent Redirect",  true}
+                                    }) {
+                                        Response response;
+                                        response.statusCode = status;
+                                        std::string written;
+                                        for (const auto& buffer : response.toBuffers<RouteNet>())
+                                            written.append(reinterpret_cast<const char*>(buffer.data()), buffer.size());
+                                        auto scope = info("status ", static_cast<int>(status));
+                                        checkEqual(written.substr(0, written.find("\r\n")), "HTTP/1.1 " + std::string(line));
+                                        const auto reply = redirectReply(status, "/there/");
+                                        checkEqual(reply.status, status);
+                                        checkEqual(reply.contentLength.value_or(1), 0u);
+                                        bool noStore = false;
+                                        for (const auto& [name, value] : reply.headers)
+                                            noStore = noStore || (name == "Cache-Control" && value == "no-store");
+                                        checkEqual(noStore, !cached);
+                                    }
+                                    then("anything else than a redirection, or a location that could split the header, is refused", [] {
+                                        requireThrows<std::invalid_argument>([] {
+                                            (void)redirectReply(Response::ok, "/there/");
+                                        });
+                                        requireThrows<std::invalid_argument>([] {
+                                            (void)redirectReply(Response::seeOther, "");
+                                        });
+                                        requireThrows<std::invalid_argument>([] {
+                                            (void)redirectReply(Response::seeOther, "/there/\r\nSet-Cookie: a=b");
+                                        });
+                                    });
+                                }};
+
 const Scenario headerNames{"Header names are ASCII tokens whatever the locale", [] {
                                Fixture    fixture;
                                Router     server("127.0.0.1", "0");

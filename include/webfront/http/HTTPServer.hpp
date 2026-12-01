@@ -267,6 +267,10 @@ struct Response : Headers {
         accepted              = 202,
         partialContent        = 206,
         movedPermanently      = 301,
+        found                 = 302,
+        seeOther              = 303,
+        temporaryRedirect     = 307,
+        permanentRedirect     = 308,
         badRequest            = 400,
         unauthorized          = 401,
         forbidden             = 403,
@@ -325,13 +329,17 @@ private:
     mutable std::string httpStatus;
 
     [[nodiscard]] static std::string toString(StatusCode code) {
-        static constexpr std::array<std::pair<StatusCode, std::string_view>, 19> names{
+        static constexpr std::array<std::pair<StatusCode, std::string_view>, 23> names{
             {{continue_, "Continue"},
              {switchingProtocols, "Switching Protocols"},
              {ok, "OK"},
              {accepted, "Accepted"},
              {partialContent, "Partial Content"},
              {movedPermanently, "Moved Permanently"},
+             {found, "Found"},
+             {seeOther, "See Other"},
+             {temporaryRedirect, "Temporary Redirect"},
+             {permanentRedirect, "Permanent Redirect"},
              {badRequest, "Bad Request"},
              {unauthorized, "Unauthorized"},
              {forbidden, "Forbidden"},
@@ -540,6 +548,38 @@ using MountResolver = std::function<MountAnswer(std::string_view segment)>;
         std::copy_n(text.data() + sent, count, out.data());
         sent += count;
         return count;
+    };
+    return reply;
+}
+
+/// A redirection to `location`, with an empty body: `301` and `308` are permanent, which browsers may cache; `302`, `303`
+/// and `307` are temporary and carry `Cache-Control: no-store`, so that a later visit asks again (a lobby that hands out a
+/// new session answers `303 See Other`). `307` and `308` keep the method and body of the request, `303` turns them into a
+/// `GET`. Throws std::invalid_argument for a status that is not a redirection, or a location that is empty or holds a
+/// control character, which would split the header.
+[[nodiscard]] inline RouteReply redirectReply(Response::StatusCode status, std::string location) {
+    switch (status) {
+        case Response::movedPermanently:
+        case Response::found:
+        case Response::seeOther:
+        case Response::temporaryRedirect:
+        case Response::permanentRedirect:
+            break;
+        default:
+            throw std::invalid_argument("redirectReply takes a redirection status (301, 302, 303, 307 or 308), not " + std::to_string(status));
+    }
+    if (location.empty() || std::any_of(location.begin(), location.end(), [](char c) {
+            return static_cast<unsigned char>(c) < 32 || c == 127;
+        }))
+        throw std::invalid_argument("redirectReply takes a non-empty location without control characters");
+    RouteReply reply;
+    reply.status = status;
+    reply.headers.emplace_back("Location", std::move(location));
+    if (status != Response::movedPermanently && status != Response::permanentRedirect)
+        reply.headers.emplace_back("Cache-Control", "no-store");
+    reply.contentLength = 0;
+    reply.body          = [](std::span<char>) {
+        return std::size_t{0};
     };
     return reply;
 }

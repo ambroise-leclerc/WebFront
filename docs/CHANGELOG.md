@@ -10,6 +10,9 @@ these entries stays in the GitHub releases and the Git history.
 
 ## Unreleased
 
+### Added
+- Redirect from a route with `http::redirectReply(status, location)` and the statuses `found` (302), `seeOther` (303), `temporaryRedirect` (307) and `permanentRedirect` (308), written with their reason phrase (#741, `docs/HTTP_ASSETS.md`).
+
 ## [1.3.0] - 2026-11-28
 
 WebFront 1.3 ships with developer environment 1.3.0. The developer environment gains inspectors of the running application

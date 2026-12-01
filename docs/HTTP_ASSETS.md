@@ -48,6 +48,19 @@ header that could split the response or that the server owns (`Content-Length`, 
 500. The registration handle removes the route when destroyed; a request already running keeps its handler. The
 binding of a request to a connection (#469) is not part of this mechanism yet.
 
+A route redirects with `http::redirectReply(status, location)` (#741): `Response::movedPermanently` (301),
+`found` (302), `seeOther` (303), `temporaryRedirect` (307) or `permanentRedirect` (308), each written with its reason phrase
+(`HTTP/1.1 303 See Other`). The reply carries `Location` and an empty body, and the temporary ones (302, 303, 307) also
+`Cache-Control: no-store`, so that a browser asks again on its next visit: a route that hands out a new session answers
+`303`, since a `301` would be cached and send every later visit to the same session. Another status, an empty location or
+one with a control character throws `std::invalid_argument`.
+
+```cpp
+auto lobby = app.addRoute("/new/", [&](const http::RouteRequest&) {
+    return http::redirectReply(http::Response::seeOther, "/s/" + sessions.create() + "/");
+});
+```
+
 `app.addRoute(prefix, handler, http::RouteOptions{.postBodyLimit = n})` also answers `POST` (#619), for a small request
 such as a JSON-RPC call: the body, announced by `Content-Length` and at most `n` bytes, is read whole before the handler
 runs and reaches it as `RouteRequest::body`. `Expect: 100-continue` gets `100 Continue` first. The server refuses, without
