@@ -11,7 +11,7 @@ these entries stays in the GitHub releases and the Git history.
 ## Unreleased
 
 ### Breaking
-- A type that converts to `std::string_view` without being a string is no longer written as text by `info()`, `fail()` and `checkEqual`: specialize `webfront::bdd::isString` (or `Printer`) for it (#739, `docs/BDD.md`).
+- A type that converts to `std::string_view` without being a string is no longer written as text by `info()`, `fail()` and `checkEqual` (it appears as `{?}` without a `Printer`): specialize `webfront::bdd::isString` (or `Printer`) for it (#739, `docs/BDD.md`).
 
 ### Added
 - Redirect from a route with `http::redirectReply(status, location)` and the statuses `found` (302), `seeOther` (303), `temporaryRedirect` (307) and `permanentRedirect` (308), written with their reason phrase (#741, `docs/HTTP_ASSETS.md`).

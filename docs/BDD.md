@@ -102,10 +102,11 @@ signedness, so `checkEqual(items.size(), 3)` neither warns nor equates `-1` with
 characters (two `const char*` are not compared as pointers; a null one equals only another null one and is written
 `nullptr`); any other pair uses `left == right`.
 
-A string is a `char*`, a `const char*`, a character array, a `std::string` or a `std::string_view` (or a class derived from them). A type
-that only converts to `std::string_view`, such as a `nlohmann::json` with MSVC, is not one: it is compared with `==` and written
-by its `Printer`, so that `checkEqual(json, "text")` never converts a JSON object to a string. A project's own string type
-opts in:
+A string is a `char*`, a `const char*`, a character array, a `std::string` (with any allocator, such as `std::pmr::string`) or a
+`std::string_view` (or a class derived from them). A type that only converts to `std::string_view`, such as a
+`nlohmann::json` with MSVC, is not one: it is compared with `==` and written by its `Printer` (`{?}` without one), so that
+`checkEqual(json, "text")` never converts a JSON object to a string. A project's own string type opts in, with the
+specialization placed before any use of the type in a check (as for `Printer`):
 
 ```cpp
 template <>

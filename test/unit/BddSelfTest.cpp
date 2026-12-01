@@ -23,6 +23,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory_resource>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -321,6 +322,7 @@ static_assert(webfront::bdd::impl::String<const char*> && webfront::bdd::impl::S
 struct DerivedString : std::string { };
 struct DerivedView : std::string_view { };
 static_assert(webfront::bdd::impl::String<DerivedString> && webfront::bdd::impl::String<DerivedView>);
+static_assert(webfront::bdd::impl::String<std::pmr::string> && webfront::bdd::impl::String<char*> && webfront::bdd::impl::String<char* const>);
 // A project's string type opts in.
 struct Name {
     std::string value;
