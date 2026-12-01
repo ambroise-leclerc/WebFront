@@ -318,6 +318,9 @@ static_assert(std::is_convertible_v<const Json&, std::string_view>);
 static_assert(!webfront::bdd::impl::String<Json>);
 static_assert(webfront::bdd::impl::String<const char*> && webfront::bdd::impl::String<char[4]> && webfront::bdd::impl::String<std::string>
               && webfront::bdd::impl::String<std::string_view>);
+struct DerivedString : std::string { };
+struct DerivedView : std::string_view { };
+static_assert(webfront::bdd::impl::String<DerivedString> && webfront::bdd::impl::String<DerivedView>);
 // A project's string type opts in.
 struct Name {
     std::string value;
@@ -425,6 +428,13 @@ const Scenario equalHolds{"checkEqual holds", [] {
                               require(!webfront::bdd::impl::equal(object, std::string{"text"}));
                               requireEqual(Json{true, "text"}, "text");
                               requireEqual(Name{"abc"}, "abc");
+                              // info() and fail() write through impl::append: the Printer, never the conversion (#739).
+                              std::string written;
+                              webfront::bdd::impl::append(written, object);
+                              requireEqual(written, "a JSON object");
+                              written.clear();
+                              webfront::bdd::impl::append(written, Name{"abc"});
+                              requireEqual(written, "abc");
                               trace.push_back("equal");
                           }};
 
