@@ -23,10 +23,13 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory_resource>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 using namespace webfront::bdd;
@@ -296,6 +299,38 @@ struct Opaque {
     int  value;
     bool operator==(const Opaque&) const = default;
 };
+// A value with a templated implicit conversion to std::string_view that throws unless it holds a string, as nlohmann::json
+// does with MSVC (#739).
+struct Json {
+    bool        holdsString;
+    std::string text;
+    template <typename T>
+        requires std::is_same_v<T, std::string_view>
+    operator T() const {
+        if (!holdsString)
+            throw std::runtime_error{"type must be string, but is object"};
+        return text;
+    }
+    bool operator==(const Json&) const = default;
+    bool operator==(std::string_view other) const {
+        return holdsString && text == other;
+    }
+};
+static_assert(std::is_convertible_v<const Json&, std::string_view>);
+static_assert(!webfront::bdd::impl::String<Json>);
+static_assert(webfront::bdd::impl::String<const char*> && webfront::bdd::impl::String<char[4]> && webfront::bdd::impl::String<std::string>
+              && webfront::bdd::impl::String<std::string_view>);
+struct DerivedString : std::string { };
+struct DerivedView : std::string_view { };
+static_assert(webfront::bdd::impl::String<DerivedString> && webfront::bdd::impl::String<DerivedView>);
+static_assert(webfront::bdd::impl::String<std::pmr::string> && webfront::bdd::impl::String<char*> && webfront::bdd::impl::String<char* const>);
+// A project's string type opts in.
+struct Name {
+    std::string value;
+                operator std::string_view() const {
+        return value;
+    }
+};
 
 }  // namespace
 
@@ -305,6 +340,16 @@ struct webfront::bdd::Printer<Color> {
         text += color == Color::red ? "red" : "blue";
     }
 };
+
+template <>
+struct webfront::bdd::Printer<Json> {
+    static void append(std::string& text, const Json& json) {
+        text += json.holdsString ? json.text : std::string{"a JSON object"};
+    }
+};
+
+template <>
+inline constexpr bool webfront::bdd::isString<Name> = true;
 
 namespace {
 
@@ -379,6 +424,20 @@ const Scenario equalHolds{"checkEqual holds", [] {
                               require(!webfront::bdd::impl::equal(none, "x"));
                               require(!webfront::bdd::impl::equal(std::string{"x"}, none));
                               requireEqual(none, static_cast<const char*>(nullptr));
+                              // A value that only converts to a string is compared with ==, not converted (#739).
+                              Json object{false, {}};
+                              requireEqual(object, object);
+                              require(!webfront::bdd::impl::equal(object, "text"));
+                              require(!webfront::bdd::impl::equal(object, std::string{"text"}));
+                              requireEqual(Json{true, "text"}, "text");
+                              requireEqual(Name{"abc"}, "abc");
+                              // info() and fail() write through impl::append: the Printer, never the conversion (#739).
+                              std::string written;
+                              webfront::bdd::impl::append(written, object);
+                              requireEqual(written, "a JSON object");
+                              written.clear();
+                              webfront::bdd::impl::append(written, Name{"abc"});
+                              requireEqual(written, "abc");
                               trace.push_back("equal");
                           }};
 
@@ -420,6 +479,7 @@ const Scenario equalFails{"checkEqual reports its operands", [] {
                               checkEqual(Opaque{1}, Opaque{2});
                               checkEqual(std::string{"left text"}, "right text");
                               checkEqual(static_cast<const char*>(nullptr), "x");
+                              checkEqual(Json{false, {}}, "text");           // written by its Printer, not converted (#739)
                               checkEqual(1.0L, std::nextafter(1.0L, 2.0L));  // written with the precision of a long double
                               trace.push_back("after check");
                               requireEqual(2, 3);
@@ -650,6 +710,7 @@ int main() {
                                       "left:  {?}\n  right: {?}",
                                       "left:  left text\n  right: right text",
                                       "left:  nullptr\n  right: x",
+                                      "left:  a JSON object\n  right: text",
                                       "left:  1\n  right: 1.0000000000000",
                                       "left:  2\n  right: 3"})
             if (xml.find(part) == std::string::npos) {

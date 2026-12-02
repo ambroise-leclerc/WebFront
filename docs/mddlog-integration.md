@@ -50,7 +50,7 @@ in its initial C++ flags so std and every importing translation unit agree.
 
 The constraints below mirror mddlog's `CMakeLists.txt` at
 `5b43265664d83c3b7135d328f611e685792a1b02`; its support matrix is tracked in
-[issue #5](https://github.com/ambroise-leclerc/mddlog/issues/5).
+[issue #5](https://github.com/Compliatory/mddlog/issues/5).
 Admission floors do not mean every newer release has been verified.
 
 | Platform | Compiler | CMake and generator |
@@ -90,8 +90,8 @@ Removing that aggregate flag would lose truncation from an admitted message when
 dump is refused or is short enough to remain complete. A host must copy borrowed record fields synchronously and remove writer
 bindings before destroying its producer ring, including exceptional exits. Legacy text
 delivery stays available. For the diagnostic/audit boundary, follow
-[mddlog's facade contract](https://github.com/ambroise-leclerc/mddlog/blob/develop/docs/migration/webfront-facade.md).
-mddlog ADR-003 was accepted on 2026-10-02, after this adoption ([mddlog#83](https://github.com/ambroise-leclerc/mddlog/pull/83)).
+[mddlog's facade contract](https://github.com/Compliatory/mddlog/blob/5b43265664d83c3b7135d328f611e685792a1b02/docs/migration/webfront-facade.md).
+mddlog ADR-003 was accepted on 2026-10-02, after this adoption ([mddlog#83](https://github.com/Compliatory/mddlog/pull/83)).
 
 ## Browser transport lane (mddlog#72)
 
