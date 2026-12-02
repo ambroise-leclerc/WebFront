@@ -62,6 +62,24 @@ and a target that is not a safe path are answered 404 without calling the resolv
 segment is cut before it is decoded, so `/s/alpha%2Fdata/` names no space and never reaches `alpha`. Creating a space
 applies the same rule, so every space that can be created is reachable.
 
+## A session lobby
+
+A multi-session application often hands out sessions at its root: `GET /` creates one and redirects to it. The root path
+belongs to the application, not to the spaces, so `app.addRootRoute(handler)` answers `/` (and only it, any query
+included) before the file providers would serve `index.html`, while `/s/<id>/` keeps serving that same `index.html` for
+each space. A `303 See Other` sends the browser to the new session without being cached, so that each visit of `/` gets
+its own (a `301` would send every later visit to the first session):
+
+```cpp
+auto lobby = app.addRootRoute([&](const webfront::http::RouteRequest&) {
+    return webfront::http::redirectReply(webfront::http::Response::seeOther, "/s/" + newSessionId() + "/");
+});
+```
+
+The handler runs on a worker thread of the server, not on its context: guard what it shares with the resolver. `GET` and
+`HEAD` reach it, other methods get 405 (or `POST` with `RouteOptions::postBodyLimit`). `/index.html` and every other path
+keep their routing, and a single root route can exist at a time. Only the application has one: a space (`WebFront::Space`) registers routes under its own prefix, never `/`. Without one, `/` serves `index.html` as before.
+
 ## What a space offers
 
 A space has the members of the application that concern its pages, with the same signatures, and its `UI` type is the

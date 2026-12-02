@@ -939,6 +939,17 @@ public:
         return httpServer.addRoute(std::move(prefix), std::move(handler), std::move(options));
     }
 
+    /** @brief Answers the root path `/` itself (with any query), for `GET` and `HEAD`, before the file providers that would
+     * serve the document root's `index.html`: a lobby that hands out a session and redirects to it with
+     * `http::redirectReply`, for instance. Only `/`: `/index.html` and every other path keep their routes and files, and
+     * the root of a space (spaces(), `/s/abc/`) still serves its `index.html`. One root route at a time; lasts as long as
+     * the returned registration. `options` as for addRoute (`secretPath` is refused). Throws std::invalid_argument for an
+     * empty handler or a second root route. Thread-safe. See docs/SPACES.md (a session lobby).
+     */
+    [[nodiscard]] http::RouteTable::Registration addRootRoute(http::RouteHandler handler, http::RouteOptions options = {}) {
+        return httpServer.addRootRoute(std::move(handler), std::move(options));
+    }
+
     /** @brief Declares that the segment following `prefix` (absolute, ending with '/', such as "/s/") is a secret, a capability
      * such as a session's identifier: WebFront never writes it to its logs, for files, routes, WebSocket upgrades and their
      * failures alike ("/s/<id>/index.html" is logged with a star in place of `<id>`), nor the message of an error raised

@@ -61,6 +61,13 @@ auto lobby = app.addRoute("/new/", [&](const http::RouteRequest&) {
 });
 ```
 
+`app.addRootRoute(handler)` (#740) answers the root path `/` itself, any query included, for `GET` and `HEAD`, before the
+file providers that would serve `index.html` of the document root. It covers `/` alone (the forms the server reads as `/`,
+such as `//`, included): `/index.html`, `/other/` and every other path keep their routes and files, and under a family of
+spaces `/s/<id>/` still serves `index.html`, since the root route belongs to the application, not to the spaces. A prefix
+route cannot be `/`, and there is one root route at a time (`std::invalid_argument`). Without one, nothing changes. The
+lobby of a multi-session application, which redirects `/` to a new session, is described in `docs/SPACES.md`.
+
 `app.addRoute(prefix, handler, http::RouteOptions{.postBodyLimit = n})` also answers `POST` (#619), for a small request
 such as a JSON-RPC call: the body, announced by `Content-Length` and at most `n` bytes, is read whole before the handler
 runs and reaches it as `RouteRequest::body`. `Expect: 100-continue` gets `100 Continue` first. The server refuses, without

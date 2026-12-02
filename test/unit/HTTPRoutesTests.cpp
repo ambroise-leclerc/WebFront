@@ -825,6 +825,16 @@ struct ProvidedFS {
     }
 };
 
+/// Serves any path with its own name as content: "file index.html" for "/", "file other/index.html" for "/other/".
+struct NamingFS {
+    explicit NamingFS(std::filesystem::path) { }
+    std::optional<fs::File> open(std::filesystem::path path) {
+        ProvidedFile::content = "file " + path.relative_path().generic_string();
+        ProvidedFile::native.clear();
+        return ProvidedFS{{}}.open({});
+    }
+};
+
 }  // namespace
 
 const Scenario filesProvider{"Files of a provider are announced by size and streamed", [] {
@@ -877,6 +887,137 @@ const Scenario filesProvider{"Files of a provider are announced by size and stre
                                      });
                                  });
                              }};
+
+const Scenario rootRoute{"The root route answers / alone, and the root of a space keeps its index.html (#740)", [] {
+                             const auto lobby = [](const RouteRequest& request) {
+                                 return redirectReply(Response::seeOther,
+                                                      request.query.empty() ? std::string("/s/new/") : "/s/new/?" + std::string(request.query));
+                             };
+                             given("a root route", [&] {
+                                 for (const auto* target : {"/", "/?from=link", "//", "/./"}) {
+                                     when("GET ", target, " is requested", [&] {
+                                         Fixture                    fixture;
+                                         Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                         auto                       route    = server.addRootRoute(lobby);
+                                         const auto                 response = fixture.answer(get(target));
+                                         then("the route answers instead of index.html", [&] {
+                                             require(response.starts_with("HTTP/1.1 303 See Other\r\n"));
+                                             require(contains(response, "Location: /s/new/"));
+                                             require(!contains(response, "file index.html"));
+                                         });
+                                     });
+                                 }
+                                 when("HEAD / is requested", [&] {
+                                     Fixture                    fixture;
+                                     Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                     auto                       route    = server.addRootRoute(lobby);
+                                     const auto                 response = fixture.answer(get("/", "HEAD"));
+                                     then("the route answers with its headers", [&] {
+                                         require(response.starts_with("HTTP/1.1 303 See Other\r\n"));
+                                         require(contains(response, "Location: /s/new/\r\n"));
+                                         require(response.ends_with("\r\n\r\n"));
+                                     });
+                                 });
+                                 when("the route accepts POST and POST / is requested with a body", [&] {
+                                     Fixture                    fixture;
+                                     Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                     std::string                seen;
+                                     auto                       post_route = server.addRootRoute(
+                                         [&](const RouteRequest& request) {
+                                             seen = std::string(request.body);
+                                             return redirectReply(Response::seeOther, "/s/new/");
+                                         },
+                                         RouteOptions{.postBodyLimit = 64});
+                                     const auto response = fixture.answer(post("/", "Content-Length: 5\r\n", "hello"));
+                                     then("the handler reads the body and answers", [&] {
+                                         require(response.starts_with("HTTP/1.1 303 See Other\r\n"));
+                                         require(seen == "hello");
+                                     });
+                                 });
+                                 when("POST / is requested", [&] {
+                                     Fixture                    fixture;
+                                     Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                     auto                       route    = server.addRootRoute(lobby);
+                                     const auto                 response = fixture.answer(get("/", "POST"));
+                                     then("it is refused as by any route that does not accept POST", [&] {
+                                         require(response.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+                                     });
+                                 });
+                                 for (const auto& [target, file] : {
+                                          std::pair{"/index.html",       "file index.html"},
+                                          std::pair{    "/other/", "file other/index.html"}
+                                 }) {
+                                     when("GET ", target, " is requested", [&] {
+                                         Fixture                    fixture;
+                                         Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                         auto                       route    = server.addRootRoute(lobby);
+                                         const auto                 response = fixture.answer(get(target));
+                                         then("the file providers serve it as before", [&] {
+                                             require(response.starts_with("HTTP/1.1 200 OK\r\n"));
+                                             require(response.ends_with(file));
+                                         });
+                                     });
+                                 }
+                                 when("the root of a space under a mount is requested", [&] {
+                                     Fixture                    fixture;
+                                     Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                     auto                       route = server.addRootRoute(lobby);
+                                     server.mount("/s/", [](std::string_view) {
+                                         return MountAnswer{};
+                                     });
+                                     const auto response = fixture.answer(get("/s/abc/"));
+                                     then("the space serves the document root's index.html", [&] {
+                                         require(response.starts_with("HTTP/1.1 200 OK\r\n"));
+                                         require(response.ends_with("file index.html"));
+                                     });
+                                 });
+                                 when("the registration is reset", [&] {
+                                     Fixture                    fixture;
+                                     Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                     auto                       route = server.addRootRoute(lobby);
+                                     route.reset();
+                                     const auto response = fixture.answer(get("/"));
+                                     then("/ serves index.html again", [&] {
+                                         require(response.starts_with("HTTP/1.1 200 OK\r\n"));
+                                         require(response.ends_with("file index.html"));
+                                     });
+                                 });
+                             });
+                             given("no root route", [&] {
+                                 Fixture                    fixture;
+                                 Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                 auto                       other    = server.addRoute("/new/", lobby);
+                                 const auto                 response = fixture.answer(get("/"));
+                                 then("/ serves index.html as before", [&] {
+                                     require(response.starts_with("HTTP/1.1 200 OK\r\n"));
+                                     require(response.ends_with("file index.html"));
+                                 });
+                             });
+                             given("a route table", [&] {
+                                 RouteTable table;
+                                 auto       root = table.addRoot(lobby);
+                                 then("a second root route, an empty handler and a secret root are refused", [&] {
+                                     requireThrows<std::invalid_argument>([&] {
+                                         (void)table.addRoot(lobby);
+                                     });
+                                     RouteTable other;
+                                     requireThrows<std::invalid_argument>([&] {
+                                         (void)other.addRoot(nullptr);
+                                     });
+                                     requireThrows<std::invalid_argument>([&] {
+                                         (void)other.addRoot(lobby, RouteOptions{.secretPath = true});
+                                     });
+                                 });
+                                 then("prefix routes coexist with it and keep their paths", [&] {
+                                     auto prefix = table.add("/new/", lobby);
+                                     require(table.find("/") != nullptr);
+                                     require(table.find("/", false) == nullptr);
+                                     require(table.find("/new/x") != nullptr && table.find("/new/x") != table.find("/"));
+                                     require(table.find("/index.html") == nullptr);
+                                     require(table.find("/other/") == nullptr);
+                                 });
+                             });
+                         }};
 
 const Scenario nativeFileKnown{"A native file known by its size reports it", [] {
                                    webfront::test::TemporaryDirectory directory;

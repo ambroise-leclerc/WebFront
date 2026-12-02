@@ -401,7 +401,8 @@ struct RouteOptions {
     std::optional<std::size_t> postBodyLimit{};
 };
 
-/// The dynamic routes of a server. Prefixes never overlap, so at most one route matches a path.
+/// The dynamic routes of a server. Prefixes never overlap, so at most one route matches a path. The root route
+/// (addRoot) answers the path "/" alone, not the paths under it.
 class RouteTable {
 public:
     struct Entry {
@@ -413,6 +414,8 @@ public:
         std::function<void(RouteReply&)> harden;
         /// See RouteOptions::postBodyLimit: unset, the route refuses `POST` with 405.
         std::optional<std::size_t> postBodyLimit;
+        /// The route answers its prefix alone ("/" for the root route), not the paths under it.
+        bool exact = false;
     };
 
 private:
@@ -478,26 +481,34 @@ public:
         // The log redaction recognizes the services space only: a secret route elsewhere could not be masked reliably.
         if (options.secretPath && !prefix.starts_with("/webfront/services/"))
             throw std::invalid_argument("A secret route must live under /webfront/services/, not '" + prefix + "'");
-        auto entry = std::make_shared<Entry>(
-            Entry{std::move(prefix), std::move(handler), options.secretPath, std::move(options.harden), options.postBodyLimit});
-        std::lock_guard lock(state->mutex);
-        for (const auto& other : state->entries)
-            if (other->prefix.starts_with(entry->prefix) || entry->prefix.starts_with(other->prefix))
-                throw std::invalid_argument("Route prefix '" + entry->prefix + "' collides with '" + other->prefix + "'");
-        state->entries.push_back(entry);
-        return {state, std::move(entry)};
+        return insert(
+            std::make_shared<Entry>(Entry{std::move(prefix), std::move(handler), options.secretPath, std::move(options.harden), options.postBodyLimit, false}));
     }
 
-    /// @return the route whose prefix starts the path, kept alive for as long as the caller holds it.
-    [[nodiscard]] std::shared_ptr<const Entry> find(std::string_view path) const {
+    /// Registers the root route: it answers the path "/" alone (with any query), every other path keeps its route or
+    /// goes to the file providers. Only RouteOptions::secretPath is refused, since a secret route lives under
+    /// /webfront/services/.
+    /// @throws std::invalid_argument for an empty handler, a secret path, or a root route already registered.
+    [[nodiscard]] Registration addRoot(RouteHandler handler, RouteOptions options = {}) {
+        if (!handler)
+            throw std::invalid_argument("A route needs a handler");
+        if (options.secretPath)
+            throw std::invalid_argument("A secret route must live under /webfront/services/, not '/'");
+        return insert(std::make_shared<Entry>(Entry{"/", std::move(handler), false, std::move(options.harden), options.postBodyLimit, true}));
+    }
+
+    /// @return the route whose prefix starts the path, or the root route for "/" (and unless `withRoot` is false), kept
+    ///         alive for as long as the caller holds it.
+    [[nodiscard]] std::shared_ptr<const Entry> find(std::string_view path, bool withRoot = true) const {
         std::lock_guard lock(state->mutex);
         for (const auto& entry : state->entries)
-            if (path.starts_with(entry->prefix))
+            if (entry->exact ? withRoot && path == entry->prefix : path.starts_with(entry->prefix))
                 return entry;
         return {};
     }
 
-    /// True for an absolute path ending with '/', other than "/", without "..", "//", "/./", control or reserved characters.
+    /// True for an absolute path ending with '/', other than "/" (see addRoot), without "..", "//", "/./", control or
+    /// reserved characters.
     [[nodiscard]] static bool validPrefix(std::string_view prefix) {
         if (prefix.size() < 2 || !prefix.starts_with('/') || !prefix.ends_with('/'))
             return false;
@@ -509,6 +520,20 @@ public:
     }
 
 private:
+    // A prefix route covers the paths that start with its prefix, an exact one only its own: two routes collide when one
+    // would answer a path of the other.
+    Registration insert(std::shared_ptr<Entry> entry) {
+        const auto covers = [](const Entry& route, const Entry& other) {
+            return route.exact ? other.exact && other.prefix == route.prefix : other.prefix.starts_with(route.prefix);
+        };
+        std::lock_guard lock(state->mutex);
+        for (const auto& other : state->entries)
+            if (covers(*entry, *other) || covers(*other, *entry))
+                throw std::invalid_argument("Route prefix '" + entry->prefix + "' collides with '" + other->prefix + "'");
+        state->entries.push_back(entry);
+        return {state, std::move(entry)};
+    }
+
     std::shared_ptr<State> state = std::make_shared<State>();
 };
 
@@ -1340,6 +1365,13 @@ public:
         return routes.add(std::move(prefix), std::move(handler), std::move(options));
     }
 
+    /// Answers the root path "/" (any query) before the file providers, which would serve its `index.html`: a lobby that
+    /// redirects to a new session, for instance. Every other path keeps its routing, and the root of a space under a mount
+    /// ("/s/abc/") still serves its `index.html`. One root route at a time (std::invalid_argument); see RouteTable::addRoot.
+    [[nodiscard]] RouteTable::Registration addRootRoute(RouteHandler handler, RouteOptions options = {}) {
+        return routes.addRoot(std::move(handler), std::move(options));
+    }
+
     /// Called, on the context's thread, with the socket of a connection upgraded to a WebSocket. A handler that also takes a
     /// `const UpgradeSpace&` receives the space of the upgrade, as its mount resolved it (empty outside the mounts), and the
     /// path of the upgrade request.
@@ -1638,8 +1670,9 @@ private:
 
     // A request, other than a WebSocket upgrade, under a registered prefix. Every method under a prefix
     // belongs to the route (405 for those it does not serve): its URLs never fall through to the providers.
-    // The routes of a space (`own`) come before the server's.
-    std::optional<RouteMatch> matchRoute(const Request& request, const RouteTable* own = nullptr) const {
+    // The routes of a space (`own`) come before the server's. Under a mount (`mounted`), the server's root route belongs
+    // to the application, not to the spaces: "/s/abc/" still serves the space's index.html.
+    std::optional<RouteMatch> matchRoute(const Request& request, const RouteTable* own = nullptr, bool mounted = false) const {
         if (request.isUpgradeRequest("websocket"))
             return {};
         auto split = routing::splitTarget(request.uri);
@@ -1647,7 +1680,7 @@ private:
             return {};
         auto route = own ? own->find(split->first) : nullptr;
         if (!route)
-            route = routes.find(split->first);
+            route = routes.find(split->first, !mounted);
         if (!route)
             return {};
         return RouteMatch{std::move(route), std::move(split->first), std::move(split->second)};
@@ -1886,7 +1919,7 @@ private:
                     throw BadRequestException();
                 space.requestPath = std::move(target->first);
             }
-            auto match = matchRoute(request, spaceRoutes.get());
+            auto match = matchRoute(request, spaceRoutes.get(), !mountPrefix.empty());
             // Under a mount, the logs show the whole path as it came, the mount's segment and the secret segments masked; a
             // secret prefix covers it as the server read it and as the space reads it. The query may quote a URL: never shown.
             const auto shown = [&](std::string_view path) {
