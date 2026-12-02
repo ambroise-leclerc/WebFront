@@ -1222,7 +1222,7 @@ try {
         assert(again.state() === 'interface', `A project with an interface must open on it: ${again.state()}`);
         await until(() => pagePreview.contentDocument?.getElementById('root')?.textContent === 'layout-one', 'The existing interface was not loaded');
         assert(again.fills('#preview') && again.style('header').display === 'none', 'The interface must fill the whole window');
-        assert(again.style('.webfront-terminal-window').visibility === 'hidden', 'The terminal must not be visible');
+        assert(again.style('.webfront-terminal-window').display === 'none', 'The terminal must not be displayed, so that nothing of it is left painted');
         const button = again.button(), icon = again.box('.webfront-terminal-toggle');
         assert(button.tagName === 'BUTTON' && button.getAttribute('aria-expanded') === 'false' && /terminal/i.test(button.getAttribute('aria-label'))
             && button.getAttribute('aria-controls') === again.panel().id, 'The icon must be a named button that controls the terminal window');
@@ -1236,16 +1236,22 @@ try {
         const session = page.querySelector('#terminal .xterm');
         assert(session, 'The terminal must be mounted while it is collapsed');
         const sessionText = () => page.querySelector('#terminal .xterm-rows')?.textContent ?? '';
+        // A collapsed window is not displayed (display: none, so that nothing of it stays painted, #747): xterm.js draws
+        // its rows once it is open, so the terminal is opened to read them and collapsed again.
+        button.click();
+        assert(again.state() === 'floating', 'The icon must open the terminal');
         // The prompt is in the terminal's buffer once the page says it is ready (mount writes it before returning), but
         // xterm.js draws its rows at the page's next animation frames, which a loaded runner can hold back for more than
         // the 10 s of until (#729): the drawing gets the bound of a launch, and a failure says whether frames still come.
         await eventually(() => sessionText().includes('>'), async () => {
             const frame = await Promise.race([new Promise(resolve => page.defaultView.requestAnimationFrame(() => resolve('came'))),
                 delay(1000).then(() => 'did not come in 1 s')]);
-            return `The collapsed terminal must have its prompt in ${bootstrapLimitMs / 1000} s; its rows: ${JSON.stringify(sessionText())}, `
+            return `The terminal must have its prompt in ${bootstrapLimitMs / 1000} s; its rows: ${JSON.stringify(sessionText())}, `
                 + `visibility: ${page.visibilityState}, an animation frame ${frame}`;
         }, {attempts: bootstrapLimitMs / 100, every: 100});
         const before = sessionText();
+        page.querySelector('.webfront-terminal-close').click();
+        assert(again.state() === 'interface' && page.activeElement === pagePreview, 'The terminal must collapse again');
 
         // The tab's context menu (#679): a right click opens it beside the tab, inside the window, with the focus on its
         // first entry and without opening the terminal.
@@ -1316,7 +1322,7 @@ try {
         const dialog = again.panel();
         assert(dialog.getAttribute('role') === 'dialog' && dialog.getAttribute('aria-modal') === 'false' && dialog.getAttribute('aria-label'),
             'The terminal window must be a named, non-modal dialog');
-        assert(again.style('.webfront-terminal-window').visibility === 'visible' && again.inside('.webfront-terminal-window') && again.fills('#preview'),
+        assert(again.style('.webfront-terminal-window').display !== 'none' && again.inside('.webfront-terminal-window') && again.fills('#preview'),
             'The terminal window must float inside the window, over the full-size interface');
         assert(dialog.contains(page.activeElement), 'The opened terminal must take the keys');
         assert(page.querySelector('#terminal .xterm') === session && sessionText() === before, 'Opening must show the same session');
@@ -1387,9 +1393,10 @@ try {
         // The close button and the shortcut collapse and open it, wherever the focus is.
         page.querySelector('.webfront-terminal-close').click();
         assert(again.state() === 'interface' && page.activeElement === pagePreview, 'Collapsing must give the keys back to the interface');
-        assert(columns() === wideScreen, 'A collapsed terminal must keep its size');
+        // A collapsed window is not displayed (display: none, nothing of it stays painted): its size is read once it is open again.
         key(pagePreview.contentDocument.body, {key: 'F9'});
         assert(again.state() === 'floating', 'F9 in the interface must open the terminal');
+        assert(columns() === wideScreen, 'A collapsed terminal must keep its size');
         // The application's capture listener on its window, installed by its own script, does not get the shortcut.
         assert(Array.isArray(pagePreview.contentWindow.seen) && pagePreview.contentWindow.seen.length === 0,
             `The shortcut must not reach the application: ${pagePreview.contentWindow.seen}`);
@@ -1509,7 +1516,7 @@ try {
         assert(workspace.shortcut === 'Ctrl+Shift+F9' && /Ctrl\+Shift\+F9/.test(toggleButton.title) && toggleButton.getAttribute('aria-keyshortcuts') === 'Control+Shift+F9',
             `The icon must name the project's shortcut: ${toggleButton.title}`);
         // The place remembered by the other page is the one of the project.
-        assert(Math.round(there.box('.webfront-terminal-window').left) === remembered.x, 'The remembered place must be the project\'s');
+        assert(Math.round(parseFloat(there.panel().style.left)) === remembered.x, 'The remembered place must be the project\'s');  // collapsed: not displayed, its place is its style
         // A second terminal in the page leaves its layout alone.
         const second = otherPage.createElement('div');
         second.style.cssText = 'width:320px;height:120px';
