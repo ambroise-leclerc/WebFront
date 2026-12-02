@@ -890,7 +890,8 @@ const Scenario filesProvider{"Files of a provider are announced by size and stre
 
 const Scenario rootRoute{"The root route answers / alone, and the root of a space keeps its index.html (#740)", [] {
                              const auto lobby = [](const RouteRequest& request) {
-                                 return redirectReply(Response::seeOther, "/s/new/?" + std::string(request.query));
+                                 return redirectReply(Response::seeOther,
+                                                      request.query.empty() ? std::string("/s/new/") : "/s/new/?" + std::string(request.query));
                              };
                              given("a root route", [&] {
                                  for (const auto* target : {"/", "/?from=link", "//", "/./"}) {
@@ -901,7 +902,7 @@ const Scenario rootRoute{"The root route answers / alone, and the root of a spac
                                          const auto                 response = fixture.answer(get(target));
                                          then("the route answers instead of index.html", [&] {
                                              require(response.starts_with("HTTP/1.1 303 See Other\r\n"));
-                                             require(contains(response, "Location: /s/new/?"));
+                                             require(contains(response, "Location: /s/new/"));
                                              require(!contains(response, "file index.html"));
                                          });
                                      });
@@ -913,7 +914,24 @@ const Scenario rootRoute{"The root route answers / alone, and the root of a spac
                                      const auto                 response = fixture.answer(get("/", "HEAD"));
                                      then("the route answers with its headers", [&] {
                                          require(response.starts_with("HTTP/1.1 303 See Other\r\n"));
-                                         require(contains(response, "Location: /s/new/?\r\n"));
+                                         require(contains(response, "Location: /s/new/\r\n"));
+                                         require(response.ends_with("\r\n\r\n"));
+                                     });
+                                 });
+                                 when("the route accepts POST and POST / is requested with a body", [&] {
+                                     Fixture                    fixture;
+                                     Server<RouteNet, NamingFS> server("127.0.0.1", "0");
+                                     std::string                seen;
+                                     auto                       post_route = server.addRootRoute(
+                                         [&](const RouteRequest& request) {
+                                             seen = std::string(request.body);
+                                             return redirectReply(Response::seeOther, "/s/new/");
+                                         },
+                                         RouteOptions{.postBodyLimit = 64});
+                                     const auto response = fixture.answer(post("/", "Content-Length: 5\r\n", "hello"));
+                                     then("the handler reads the body and answers", [&] {
+                                         require(response.starts_with("HTTP/1.1 303 See Other\r\n"));
+                                         require(seen == "hello");
                                      });
                                  });
                                  when("POST / is requested", [&] {

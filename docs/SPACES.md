@@ -78,7 +78,7 @@ auto lobby = app.addRootRoute([&](const webfront::http::RouteRequest&) {
 
 The handler runs on a worker thread of the server, not on its context: guard what it shares with the resolver. `GET` and
 `HEAD` reach it, other methods get 405 (or `POST` with `RouteOptions::postBodyLimit`). `/index.html` and every other path
-keep their routing, and a single root route can exist at a time. Without one, `/` serves `index.html` as before.
+keep their routing, and a single root route can exist at a time. Only the application has one: a space (`WebFront::Space`) registers routes under its own prefix, never `/`. Without one, `/` serves `index.html` as before.
 
 ## What a space offers
 
