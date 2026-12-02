@@ -14,6 +14,7 @@ these entries stays in the GitHub releases and the Git history.
 - A type that converts to `std::string_view` without being a string is no longer written as text by `info()`, `fail()` and `checkEqual` (it appears as `{?}` without a `Printer`): specialize `webfront::bdd::isString` (or `Printer`) for it (#739, `docs/BDD.md`).
 
 ### Added
+- `app.bootstrap("developer")` prints on standard output the absolute project, the manifest directory when it is another one and the data directory of the developer environment, whatever the launch directory; `DeveloperBootstrapOptions::announceLocation = false` silences it (#746, `docs/DEVELOPER_ENVIRONMENT.md`).
 - Redirect from a route with `http::redirectReply(status, location)` and the statuses `found` (302), `seeOther` (303), `temporaryRedirect` (307) and `permanentRedirect` (308), written with their reason phrase (#741, `docs/HTTP_ASSETS.md`).
 - Answer the root path `/` from the application with `app.addRootRoute(handler)`, before the document root's `index.html`, while `/s/<id>/` of a family of spaces keeps serving it: a session lobby redirects `/` to a new session in one step (#740, `docs/SPACES.md`).
 

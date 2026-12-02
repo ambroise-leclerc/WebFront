@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -39,6 +40,12 @@ struct DeveloperBootstrapOptions {
     /// empty for the project directory itself. The paths the manifest contains stay relative to the project directory.
     /// Needs an environment that reads "manifestDirectory" (0.6.2 or later); an earlier one looks in the project directory.
     std::string manifestDirectory{};
+    /// Whether bootstrap() tells where the environment keeps its data (developer::locationLines): the absolute project, the
+    /// manifest directory when it is another one, and the data directory, which also holds the cached environment archive.
+    /// An application whose output is its own turns it off.
+    bool announceLocation{true};
+    /// Where that text goes; null for std::cout, next to the URL the application prints.
+    std::ostream* locationOutput{nullptr};
 };
 
 namespace developer {
@@ -69,6 +76,16 @@ inline void validateBootstrap(std::string_view mode, const std::filesystem::path
         if (*fs::safeRelativePath(options.manifestDirectory).begin() == ".webfront")
             throw std::invalid_argument("The manifest directory cannot be inside .webfront");
     }
+}
+
+/// Where the environment keeps its data, one fact per line, for a project that is already canonical (absolute): the project, the
+/// manifest directory when it is not the project itself, and the data directory (packages, build, preview, history, journal,
+/// window state and the cached environment archive `environment.tgz`), so a relaunch does not depend on the launch directory.
+inline std::string locationLines(const std::filesystem::path& project, std::string_view manifestDirectory) {
+    std::string lines = "WebFront developer project: " + project.string() + '\n';
+    if (!manifestDirectory.empty())
+        lines += "WebFront developer manifest: " + (project / std::filesystem::path(manifestDirectory)).lexically_normal().string() + '\n';
+    return lines + "WebFront developer data: " + (project / ".webfront" / "developer").string() + '\n';
 }
 
 /// The environment contract this C++ implements. An environment's environment.json declares the "protocol" it
@@ -148,6 +165,8 @@ public:
         store = std::make_shared<developer::Store>(project);
         this->useDeveloperEnvironment();
         registerBridge(developer::bootstrapConfig(options));
+        if (options.announceLocation)
+            (options.locationOutput ? *options.locationOutput : std::cout) << developer::locationLines(project, options.manifestDirectory) << std::flush;
     }
 
     /// The canonical project directory, empty when none was given.

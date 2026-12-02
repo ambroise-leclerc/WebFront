@@ -591,6 +591,68 @@ const Scenario environmentLearns{
     }};
 
 namespace {
+/// Moves the process to another directory for the length of a scope.
+struct WorkingDirectory {
+    explicit WorkingDirectory(const std::filesystem::path& directory) : before(std::filesystem::current_path()) {
+        std::filesystem::current_path(directory);
+    }
+    WorkingDirectory(const WorkingDirectory&)            = delete;
+    WorkingDirectory& operator=(const WorkingDirectory&) = delete;
+    ~WorkingDirectory() {
+        std::filesystem::current_path(before);
+    }
+    std::filesystem::path before;
+};
+}  // namespace
+
+const Scenario environmentSaysWhereItLives{
+    "The application says where the developer environment keeps its data",
+    [] {
+        using App = BasicDeveloperApp<QuietFrontend>;
+        given("a project given as a path relative to the launch directory", [&] {
+            TemporaryDirectory launch;
+            std::filesystem::create_directories(launch.path() / "life-project");
+            const WorkingDirectory here(launch.path());
+            App                    app("life-project", WebFrontConfig{.port = "0"});
+            std::ostringstream     out;
+            when("it bootstraps", [&] {
+                app.bootstrap("developer", {.environment = "https://example.test/env.tgz", .integrity = "sha512-abc", .locationOutput = &out});
+                then("one line each gives the absolute project and data directories", [&] {
+                    const auto project = std::filesystem::canonical(launch.path() / "life-project");
+                    requireEqual(out.str(),
+                                 "WebFront developer project: " + project.string()
+                                     + "\nWebFront developer data: " + (project / ".webfront" / "developer").string() + "\n");
+                });
+            });
+        });
+        given("a manifest directory", [&] {
+            TemporaryDirectory project;
+            App                app(project.path(), WebFrontConfig{.port = "0"});
+            std::ostringstream out;
+            when("it bootstraps", [&] {
+                app.bootstrap(
+                    "developer",
+                    {.environment = "https://example.test/env.tgz", .integrity = "sha512-abc", .manifestDirectory = "js/developer", .locationOutput = &out});
+                then("a line names that directory too", [&] {
+                    require(out.str(), contains("WebFront developer manifest: " + (app.projectDirectory() / "js" / "developer").string() + "\n"));
+                });
+            });
+        });
+        given("the announcement turned off", [&] {
+            TemporaryDirectory project;
+            App                app(project.path(), WebFrontConfig{.port = "0"});
+            std::ostringstream out;
+            when("it bootstraps", [&] {
+                app.bootstrap("developer",
+                              {.environment = "https://example.test/env.tgz", .integrity = "sha512-abc", .announceLocation = false, .locationOutput = &out});
+                then("nothing is written", [&] {
+                    require(out.str().empty());
+                });
+            });
+        });
+    }};
+
+namespace {
 constexpr auto                 manifestPath = "webfront.project.json";
 constexpr auto                 lockPath     = "webfront-packages.lock.json";
 const std::vector<std::string> pair{manifestPath, lockPath};

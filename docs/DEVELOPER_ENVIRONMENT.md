@@ -89,6 +89,20 @@ The configuration pins one version and its SHA-512 rather than resolving a mutab
 `DeveloperBootstrapOptions{.environment = url, .integrity = trustedHash}` still selects a different
 HTTPS/CORS repository or a same-origin test fixture. Users install no JavaScript tooling.
 
+At launch `bootstrap("developer")` prints where the environment keeps its data, one fact per line, with absolute paths so the
+output does not depend on the directory the process was started from:
+
+```text
+WebFront developer project: /home/me/life-project
+WebFront developer manifest: /home/me/life-project/js/developer
+WebFront developer data: /home/me/life-project/.webfront/developer
+```
+
+The `manifest` line appears only when `manifestDirectory` names another directory than the project. The data directory holds
+`packages/`, `build/`, `preview/`, `history.json`, `journal/`, the window state files and the cached environment archive
+`environment.tgz`: nothing is stored outside the project. `DeveloperBootstrapOptions{.announceLocation = false}` turns the lines
+off; `.locationOutput` redirects them to another stream than `std::cout`.
+
 The current environment archive contains the pinned Life starter descriptor. `wf create life` downloads and
 verifies that separate archive, creates a new `ui` directory and prints the install/preview/embed
 commands. Existing directories are never replaced. The trusted environment hash protects both
