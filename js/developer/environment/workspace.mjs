@@ -225,7 +225,7 @@ const styles = `
 ${floating} body>header{display:none}
 .webfront-terminal-window{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;box-sizing:border-box;background:#141821}
 ${floating} .webfront-terminal-window{position:fixed;z-index:2147483646;border:1px solid #46536a;border-radius:8px;box-shadow:0 8px 32px #000a;resize:both;overflow:hidden;max-width:100vw;max-height:100vh}
-:root[${attribute}=interface] .webfront-terminal-window{visibility:hidden}
+:root[${attribute}=interface] .webfront-terminal-window{display:none}
 .webfront-terminal-bar{display:none;flex:none;align-items:center;justify-content:space-between;padding:0 4px 0 12px;background:#202737;color:#e8edf4;font:13px system-ui;cursor:move;user-select:none;touch-action:none}
 ${floating} .webfront-terminal-bar{display:flex}
 .webfront-terminal-bar:focus-visible,.webfront-terminal-close:focus-visible{outline:2px solid #d7fa85;outline-offset:-2px}

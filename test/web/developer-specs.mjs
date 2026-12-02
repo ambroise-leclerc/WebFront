@@ -1222,7 +1222,7 @@ try {
         assert(again.state() === 'interface', `A project with an interface must open on it: ${again.state()}`);
         await until(() => pagePreview.contentDocument?.getElementById('root')?.textContent === 'layout-one', 'The existing interface was not loaded');
         assert(again.fills('#preview') && again.style('header').display === 'none', 'The interface must fill the whole window');
-        assert(again.style('.webfront-terminal-window').visibility === 'hidden', 'The terminal must not be visible');
+        assert(again.style('.webfront-terminal-window').display === 'none', 'The terminal must not be displayed, so that nothing of it is left painted');
         const button = again.button(), icon = again.box('.webfront-terminal-toggle');
         assert(button.tagName === 'BUTTON' && button.getAttribute('aria-expanded') === 'false' && /terminal/i.test(button.getAttribute('aria-label'))
             && button.getAttribute('aria-controls') === again.panel().id, 'The icon must be a named button that controls the terminal window');
@@ -1316,7 +1316,7 @@ try {
         const dialog = again.panel();
         assert(dialog.getAttribute('role') === 'dialog' && dialog.getAttribute('aria-modal') === 'false' && dialog.getAttribute('aria-label'),
             'The terminal window must be a named, non-modal dialog');
-        assert(again.style('.webfront-terminal-window').visibility === 'visible' && again.inside('.webfront-terminal-window') && again.fills('#preview'),
+        assert(again.style('.webfront-terminal-window').display !== 'none' && again.inside('.webfront-terminal-window') && again.fills('#preview'),
             'The terminal window must float inside the window, over the full-size interface');
         assert(dialog.contains(page.activeElement), 'The opened terminal must take the keys');
         assert(page.querySelector('#terminal .xterm') === session && sessionText() === before, 'Opening must show the same session');
