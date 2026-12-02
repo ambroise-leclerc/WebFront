@@ -22,7 +22,7 @@
   "js/developer/environment/development.mjs": "29097775f382354e4a0269827754646d293c5c526db4426a760a01a581db96f2",
   "js/developer/environment/testing.mjs": "e3826c275c3ce75decc2ff63a7152c472811c5497e6d348cc5ea0073b2846a4f",
   "js/developer/environment/terminal.mjs": "3b4dd07636fde64f12d350cc857573232da089fb9c889bf5d917a52f32185811",
-  "js/developer/environment/workspace.mjs": "978caa51b393c0cd3f92c97a3ed5925274717c1d7403506703fd2face0ac8fe0",
+  "js/developer/environment/workspace.mjs": "3d11d99228593b2b3af95e3537a3e62b9569e5bfac2387403bd51ed621be8f38",
   "js/developer/environment/menu.mjs": "a1703bf927058f8641b82c469335fd430a723880a336e16dfbd3a8296287b7fa",
   "js/developer/environment/inspector-host.mjs": "4b48bd862cc369ba006990303393ca861e2164627013f464f00de9ac893777ea",
   "js/developer/environment/inspector.mjs": "eaacc50bffa03a955324a9a3634a1d92afd1c7962bae88cb982b15cf047cb2b3",
@@ -60,5 +60,5 @@
   "js/developer/webfront.project.json": "a40e935b904f23e289b3f0a8e27c0dcc3b4529de4c2eba317a3b0544ab259e10",
   "js/core/bootstrap/bootstrap.bundle.mjs": "18a0567efa928fddbaa3f8d16a4d1e8440f21709ff2e3058d10ba406b2e9b66d",
   "js/developer/environment/packages.bundle.mjs": "42bae05e30369e1be5c28f28860b1e1d8cfc34ab1239cbb396fbc7ddb259d456",
-  "include/webfront/system/DeveloperReleaseData.hpp": "6feda133ad3663bcb825825b8dad08523288314f9560939419861587167a6a61"
+  "include/webfront/system/DeveloperReleaseData.hpp": "0419d0f1f03f0047b2113917d2a625feeb0676cf8cb0d18c1264a98df40f249c"
 }
