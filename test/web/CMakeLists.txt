@@ -121,6 +121,11 @@ if(UNIX)
     set_tests_properties(RealXdgRootsReachTests PROPERTIES TIMEOUT 20 LABELS fast)
 endif()
 
+# The start-up measurement reads its milestones on either stream: xvfb-run merges standard error into standard output.
+add_test(NAME StartupTimeStreams COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DDIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/startup-streams-check" -P "${PROJECT_SOURCE_DIR}/test/cmake/CheckStartupTimeStreams.cmake")
+set_tests_properties(StartupTimeStreams PROPERTIES TIMEOUT 20 LABELS fast)
+
 # The publication script that archives the files in a release refuses a missing or invalid manifest (needs bash and jq).
 find_program(WEBFRONT_BASH bash)
 find_program(WEBFRONT_JQ jq)

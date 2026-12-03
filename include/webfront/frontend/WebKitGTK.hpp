@@ -959,7 +959,7 @@ struct Session : FailureState {
         if (closed)
             return;
         navigationTimer = a.timeoutAdd(frontend::detail::timerMilliseconds(startupTimeout, "WebKitGTKFrontend"), onNavigationTimeout, this);
-        presentTimer    = a.timeoutAdd(frontend::detail::Presentation::maximumDelayMs, onPresentTimeout, this);
+        presentTimer    = a.timeoutAdd(presentation.delayMs, onPresentTimeout, this);
         presentHidden();
         trace("load started");
         a.load(view, url.c_str());
@@ -971,7 +971,7 @@ struct Session : FailureState {
     /// Starts the load of a secondary window and returns: the loop of the application's own window drives it.
     void start(const std::string& url) {
         navigationTimer = a.timeoutAdd(frontend::detail::timerMilliseconds(startupTimeout, "WebKitGTKFrontend"), onNavigationTimeout, this);
-        presentTimer    = a.timeoutAdd(frontend::detail::Presentation::maximumDelayMs, onPresentTimeout, this);
+        presentTimer    = a.timeoutAdd(presentation.delayMs, onPresentTimeout, this);
         presentHidden();
         a.load(view, url.c_str());
     }
