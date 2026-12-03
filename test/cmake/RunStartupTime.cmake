@@ -54,8 +54,9 @@ function(start_once label)
     endif()
     set(ready "${CMAKE_MATCH_1}" PARENT_SCOPE)
     # The window must have been shown: a regression that never shows it must not pass on the bridge's answer alone.
-    if(NOT error MATCHES "WebFront startup: window shown at ([0-9]+) ms")
-        message(FATAL_ERROR "The ${label} start never reported its window as shown:\n${error}")
+    # The trace is written to standard error, but xvfb-run merges it into standard output.
+    if(NOT "${output}\n${error}" MATCHES "WebFront startup: window shown at ([0-9]+) ms")
+        message(FATAL_ERROR "The ${label} start never reported its window as shown:\n${output}${error}")
     endif()
     set(shown "${CMAKE_MATCH_1}" PARENT_SCOPE)
 endfunction()

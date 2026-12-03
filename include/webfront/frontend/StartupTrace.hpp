@@ -127,9 +127,10 @@ struct Presentation {
     /// The window is made opaque at the latest this long after the load starts, painted or not.
     static constexpr unsigned maximumDelayMs = 1000;
 
+    unsigned              delayMs = maximumDelayMs;  // a test of the first frame lengthens it
     bool                  shown   = false;
-    bool                  byFrame = false;  // the page's first frame, not the delay, made the window opaque
-    std::function<void()> windowShown;      // test hook: called once the window is made opaque
+    bool                  byFrame = false;           // the page's first frame, not the delay, made the window opaque
+    std::function<void()> windowShown;               // test hook: called once the window is made opaque
 
     /// True for the first call only: the caller then shows the window and calls announce().
     [[nodiscard]] bool begin(bool frame) noexcept {

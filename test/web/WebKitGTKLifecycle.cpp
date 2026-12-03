@@ -611,10 +611,13 @@ void mediaOptOutIsScoped() {
         throw std::runtime_error(failure);
 }
 
-/// The window becomes opaque at the page's first frame; a page that never reports one is shown by the delay.
+/// The window becomes opaque at the page's first frame; a page that never reports one is shown by the delay. The first
+/// case lengthens the delay so that a loaded runner cannot let it win against the frame.
 void firstFramePresentation(bool noFrame) {
     bool shown = false, byFrame = false;
     ScenarioFrontend::configure = [&](gtk::Session& session) {
+        if (!noFrame)
+            session.presentation.delayMs = 30'000;
         session.presentation.windowShown = [&] {
             shown   = true;
             byFrame = session.presentation.byFrame;
