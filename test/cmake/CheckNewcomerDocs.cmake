@@ -157,13 +157,16 @@ foreach(text agents ci frontends)
     endif()
 endforeach()
 # Both public languages must retain the runnable path and the same version pins.
-_read(readme_fr README.fr.md)
-_require("${readme}" "[Français](README.fr.md)" "French language switch")
-_require("${readme_fr}" "[English](README.md)" "English language switch")
+# The translations live in docs/, so their links are relative to it.
+_read(readme_fr docs/README.fr.md)
+_require("${readme}" "[Français](docs/README.fr.md)" "French language switch")
+_require("${readme_fr}" "[English](../README.md)" "English language switch")
+_require("${readme}" "](docs/HOST_LOOP_EXAMPLE.md)" "host-loop guide link")
+_require("${readme_fr}" "](HOST_LOOP_EXAMPLE.md)" "French host-loop guide link")
 foreach(command "cmake --build build --target WebFrontHostLoop --parallel 2"
         "build/examples/WebFrontHostLoop --quality 0"
         "build/examples/WebFrontHostLoop --engine cuda --glass --stats"
-        "-DWEBFRONT_HOST_LOOP_CUDA=OFF" "docs/HOST_LOOP_EXAMPLE.md"
+        "-DWEBFRONT_HOST_LOOP_CUDA=OFF"
         "wf create life" "wf init" "wf install react@19.3.1 react-dom@19.3.1"
         "wf dev ui/main.tsx" "wf install jasmine-core@7.0.2"
         "wf install typescript@5.9.3 @types/react@19.3.0 @types/react-dom@19.3.0"
@@ -177,10 +180,10 @@ foreach(command "cmake --build build --target WebFrontHostLoop --parallel 2"
     endforeach()
 endforeach()
 # The Chinese quick start shares the same build, package and embedding commands.
-_read(readme_zh README.zh-CN.md)
-_require("${readme}" "[简体中文](README.zh-CN.md)" "Chinese language switch from English")
+_read(readme_zh docs/README.zh-CN.md)
+_require("${readme}" "[简体中文](docs/README.zh-CN.md)" "Chinese language switch from English")
 _require("${readme_fr}" "[简体中文](README.zh-CN.md)" "Chinese language switch from French")
-_require("${readme_zh}" "[English](README.md)" "English language switch from Chinese")
+_require("${readme_zh}" "[English](../README.md)" "English language switch from Chinese")
 _require("${readme_zh}" "[Français](README.fr.md)" "French language switch from Chinese")
 foreach(command "CMake **${cmake_minimum}+**" "wf create life" "wf init"
         "wf install react@19.3.1 react-dom@19.3.1" "wf dev ui/main.tsx"

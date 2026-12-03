@@ -18,6 +18,9 @@ these entries stays in the GitHub releases and the Git history.
 - Redirect from a route with `http::redirectReply(status, location)` and the statuses `found` (302), `seeOther` (303), `temporaryRedirect` (307) and `permanentRedirect` (308), written with their reason phrase (#741, `docs/HTTP_ASSETS.md`).
 - Answer the root path `/` from the application with `app.addRootRoute(handler)`, before the document root's `index.html`, while `/s/<id>/` of a family of spaces keeps serving it: a session lobby redirects `/` to a new session in one step (#740, `docs/SPACES.md`).
 
+### Changed
+- The French and Chinese READMEs move to `docs/README.fr.md` and `docs/README.zh-CN.md`, so the repository root keeps only the files Git, GitHub, CMake and the agents need there (#752).
+
 ### Fixed
 - Compare a type that merely converts to `std::string_view`, such as `nlohmann::json` with MSVC, with `==` in `checkEqual` and `requireEqual`, and write it by its `Printer`, instead of converting it and throwing (#739, `docs/BDD.md`).
 
