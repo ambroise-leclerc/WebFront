@@ -9,7 +9,7 @@
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C)](CMakeLists.txt)
 [![Header-only](https://img.shields.io/badge/library-header--only-2EA043)](include/)
 
-[English](README.md) · [Français](README.fr.md) · [简体中文](README.zh-CN.md)
+[English](README.md) · [Français](docs/README.fr.md) · [简体中文](docs/README.zh-CN.md)
 
 WebFront is a C++ UI framework that produces modern, reactive interfaces. It is a header-only C++23 library: your application logic stays in C++, the UI is built with TypeScript, React and browser-compatible packages, and the finished application ships as a single executable.
 
