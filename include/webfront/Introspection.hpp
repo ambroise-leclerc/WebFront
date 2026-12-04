@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <source_location>
 #include <stdexcept>
@@ -161,24 +162,58 @@ template <typename T>
     return detail::typescriptName<T>();
 }
 
+namespace detail {
+/// Appends the declarations of the described structures that T is or holds, each once and after those it names.
+template <typename T>
+void declareStructures(std::set<std::string>& declared, std::string& text) {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (bridge::described<U>) {
+        static_assert(std::default_initializable<U>, "A declared structure must be default-constructible");
+        if (!declared.insert(std::string{bridge::structName<U>()}).second)
+            return;
+        std::string fields, bounds;
+        const U     object{};
+        bridge::forEachField(object, [&](const auto& member, const auto& value) {
+            declareStructures<decltype(value)>(declared, text);
+            fields += (fields.empty() ? "" : ", ") + std::string(member.name) + ": " + typescriptName<decltype(value)>();
+            if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
+                bounds += (bounds.empty() ? "" : "; ") + std::string(member.name) + ": " + std::format("{} to {}", member.min, member.max);
+        });
+        text += (bounds.empty() ? std::string{} : "/** " + bounds + " */\n") + "export type " + std::string{bridge::structName<U>()} + " = [" + fields + "];\n";
+    } else if constexpr (msg::is_variant_v<U>) {
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            (declareStructures<std::variant_alternative_t<I, U>>(declared, text), ...);
+        }(std::make_index_sequence<std::variant_size_v<U>>{});
+    } else if constexpr (msg::is_expected_v<U>) {
+        if constexpr (!std::is_void_v<typename U::value_type>)
+            declareStructures<typename U::value_type>(declared, text);
+        declareStructures<typename U::error_type>(declared, text);
+    } else if constexpr (requires { typename U::value_type; }) {
+        if constexpr (!std::same_as<std::remove_cvref_t<typename U::value_type>, U>)
+            declareStructures<typename U::value_type>(declared, text);
+    } else if constexpr (requires { std::tuple_size<U>::value; }) {
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            (declareStructures<std::tuple_element_t<I, U>>(declared, text), ...);
+        }(std::make_index_sequence<std::tuple_size_v<U>>{});
+    }
+}
+}  // namespace detail
+
 /**
- * The TypeScript declaration of the described structure T (bridge::Struct<T>): a labelled tuple, since a structure
- * crosses the bridge as the tuple of its fields. The bounds of its numeric fields are written in its comment.
+ * The TypeScript declarations of the described structures given and of those they hold: a labelled tuple each, since a
+ * structure crosses the bridge as the tuple of its fields. The bounds of numeric fields are written in the comment.
+ * Name every structure of a .d.ts file in one call, so that a shared one is declared once.
  *
  *     // speed: 1 to 10
  *     export type Settings = [speed: number, title: string];
  */
-template <typename T>
-    requires bridge::described<T> && std::default_initializable<T>
+template <typename... T>
+    requires(bridge::described<T> && ...)
 [[nodiscard]] std::string typescriptDeclaration() {
-    std::string fields, bounds;
-    const T     object{};
-    bridge::forEachField(object, [&](const auto& member, const auto& value) {
-        fields += (fields.empty() ? "" : ", ") + std::string(member.name) + ": " + detail::typescriptName<decltype(value)>();
-        if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
-            bounds += (bounds.empty() ? "" : "; ") + std::string(member.name) + ": " + std::format("{} to {}", member.min, member.max);
-    });
-    return (bounds.empty() ? std::string{} : "/** " + bounds + " */\n") + "export type " + std::string{bridge::structName<T>()} + " = [" + fields + "];\n";
+    std::set<std::string> declared;
+    std::string           text;
+    (detail::declareStructures<T>(declared, text), ...);
+    return text;
 }
 
 /// The signature of a function as a page declares it: `(a: number, b: string) => Promise<string>`. A call from JavaScript

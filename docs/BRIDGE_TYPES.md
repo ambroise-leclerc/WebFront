@@ -57,7 +57,8 @@ app.cppFunction("applySettings", [](const Settings& settings) { /* ... */ });
 - A numeric field declared with bounds refuses a value outside them when it comes from the page: the Promise is rejected
   with `webfront.malformed` and the callback does not run. A tuple of another number of fields is refused likewise.
 - `inspect::typescriptDeclaration<Settings>()` writes the declaration of the page, a labelled tuple, with the bounds in
-  its comment; write it to a `.d.ts` file of the project and `wf check` verifies the page against the C++ type:
+  its comment. It declares the structures it holds too (name every structure of one file in one call,
+  `typescriptDeclaration<A, B>()`); write it to a `.d.ts` file of the project and `wf check` verifies the page against the C++ type:
 
   ```ts
   /** speed: 1 to 10 */

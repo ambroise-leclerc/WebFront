@@ -28,6 +28,18 @@
 
 using namespace webfront::bdd;
 
+namespace {
+struct Ratio {
+    float value{1};
+};
+}  // namespace
+
+template <>
+struct webfront::bridge::Struct<Ratio> {
+    static constexpr std::string_view name   = "Ratio";
+    static constexpr auto             fields = std::tuple{field("value", &Ratio::value, 0.1, 10)};
+};
+
 using namespace std;
 using namespace webfront;
 using bridge_fixture::Point;
@@ -140,6 +152,20 @@ const Scenario namedStructures{
                     });
                 }
             });
+            then("a float field is checked as sent, and accepts its own bounds", [&] {
+                requireEqual(readAs<Ratio>(wireOf(tuple<double>{0.1})).value, 0.1f);
+                requireEqual(readAs<Ratio>(wireOf(Ratio{0.1f})).value, 0.1f);
+                requireEqual(readAs<Ratio>(wireOf(tuple<double>{10})).value, 10.0f);
+                for (const double outside : {10.0000001, 0.0999999}) {
+                    const auto bytes = wireOf(tuple<double>{outside});
+                    requireThrows<runtime_error>([&] {
+                        (readAs<Ratio>(bytes));
+                    });
+                }
+            });
+            then("two structures sharing another are declared with it once", [&] {
+                requireEqual(inspect::typescriptDeclaration<Point, Point>(), string{"export type Point = [x: number, y: number];\n"});
+            });
             then("a tuple of another number of fields, or a field of another type, is refused", [&] {
                 requireThrows<runtime_error>([&] {
                     (readAs<Point>(wireOf(tuple<double>{1})));
@@ -161,7 +187,8 @@ const Scenario namedStructures{
                 requireEqual(inspect::typescriptType<vector<Point>>(), string{"Point[]"});
                 requireEqual(inspect::typescriptDeclaration<Point>(), string{"export type Point = [x: number, y: number];\n"});
                 requireEqual(inspect::typescriptDeclaration<Settings>(),
-                             string{"/** speed: 1 to 10 */\nexport type Settings = [speed: number, title: string, wrap: boolean, origin: Point, path: Point[], "
+                             string{"export type Point = [x: number, y: number];\n/** speed: 1 to 10 */\nexport type Settings = [speed: number, title: string, "
+                                    "wrap: boolean, origin: Point, path: Point[], "
                                     "counts: [string, number][], note: string | null];\n"});
             });
         });

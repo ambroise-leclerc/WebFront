@@ -105,8 +105,8 @@ const Scenario reflectedStructures{"A structure described by reflection crosses 
                                            });
                                        });
                                        then("its declaration names its members and its bounds", [&] {
-                                           requireEqual(
-                                               inspect::typescriptDeclaration<Shot>(),
-                                               string{"/** samples: 1 to 64 */\nexport type Shot = [samples: number, label: string, corners: Pixel[]];\n"});
+                                           requireEqual(inspect::typescriptDeclaration<Shot>(),
+                                                        string{"export type Pixel = [x: number, y: number];\n/** samples: 1 to 64 */\nexport type Shot = "
+                                                               "[samples: number, label: string, corners: Pixel[]];\n"});
                                        });
                                    }};

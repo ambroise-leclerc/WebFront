@@ -40,10 +40,13 @@ struct Member {
 /// A numeric member with inclusive bounds: a value outside them, received from the page, is refused.
 template <typename T, typename M>
 struct BoundedMember {
+    /// The bounds of a floating member keep the precision of a number of the page.
+    using Bound = std::conditional_t<std::is_floating_point_v<M>, double, M>;
+
     std::string_view name;
     M T::*                pointer;
-    M                     min;
-    M                     max;
+    Bound                 min;
+    Bound                 max;
     static constexpr bool bounded = true;
 };
 
@@ -56,7 +59,8 @@ template <typename T, typename M>
 /// Describes a numeric member that must stay within `min` and `max`, both included.
 template <typename T, typename M>
     requires(std::is_arithmetic_v<M> && !std::same_as<M, bool>)
-[[nodiscard]] constexpr BoundedMember<T, M> field(std::string_view name, M T::* pointer, std::type_identity_t<M> min, std::type_identity_t<M> max) noexcept {
+[[nodiscard]] constexpr BoundedMember<T, M>
+field(std::string_view name, M T::* pointer, typename BoundedMember<T, M>::Bound min, typename BoundedMember<T, M>::Bound max) noexcept {
     return {name, pointer, min, max};
 }
 
@@ -134,7 +138,11 @@ constexpr void forEachField(Object& object, Visitor&& visit) {
                 if constexpr (ranges.size() == 1) {
                     static_assert(std::is_arithmetic_v<M> && !std::same_as<M, bool>, "bridge::Range applies to numeric members only");
                     constexpr auto range = std::meta::extract<Range>(ranges[0]);
-                    visit(BoundedMember<T, M>{std::meta::identifier_of(member), &[:member:], static_cast<M>(range.min), static_cast<M>(range.max)},
+                    using Bound          = typename BoundedMember<T, M>::Bound;
+                    static_assert(static_cast<double>(static_cast<Bound>(range.min)) == range.min
+                                      && static_cast<double>(static_cast<Bound>(range.max)) == range.max,
+                                  "The bounds of an integer member must be integers of its type");
+                    visit(BoundedMember<T, M>{std::meta::identifier_of(member), &[:member:], static_cast<Bound>(range.min), static_cast<Bound>(range.max)},
                           object.[:member:]);
                 } else
                     visit(Member<T, M>{std::meta::identifier_of(member), &[:member:]}, object.[:member:]);

@@ -1358,18 +1358,29 @@ private:
                                      + std::to_string(static_cast<std::size_t>(data[1])) + " were given");
         data = data.subspan(2);
         bridge::forEachField(param, [&](const auto& member, auto& value) {
-            // An integer is checked as sent: its conversion drops the fraction, which would bring 10.9 within 1 to 10.
-            if constexpr (std::remove_cvref_t<decltype(member)>::bounded && std::is_integral_v<std::remove_cvref_t<decltype(value)>>)
+            using Value = std::remove_cvref_t<decltype(value)>;
+            if constexpr (std::remove_cvref_t<decltype(member)>::bounded) {
+                const auto refuse = [&] {
+                    throw std::runtime_error("The field " + std::string(member.name) + " of " + name + " is outside its bounds");
+                };
+                // The number is checked as sent: its conversion could bring 10.9, or a float just above 10, within 1 to 10.
+                // A float member also accepts the float nearest to a bound, which is what C++ itself sends for it.
                 if (data.size() >= 1u + sizeof(double) && static_cast<CodedType>(data[0]) == CodedType::number) {
                     double sent;
                     std::copy_n(&data[1], sizeof(sent), reinterpret_cast<std::byte*>(&sent));
-                    if (!(sent >= static_cast<double>(member.min) && sent <= static_cast<double>(member.max)))
-                        throw std::runtime_error("The field " + std::string(member.name) + " of " + name + " is outside its bounds");
+                    const double min = static_cast<double>(member.min), max = static_cast<double>(member.max);
+                    const double low  = std::min(min, static_cast<double>(static_cast<Value>(member.min)));
+                    const double high = std::max(max, static_cast<double>(static_cast<Value>(member.max)));
+                    if (!(sent >= low && sent <= high))
+                        refuse();
                 }
-            decodeParameter(value, data);
-            if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
-                if (!(value >= member.min && value <= member.max))
-                    throw std::runtime_error("The field " + std::string(member.name) + " of " + name + " is outside its bounds");
+                decodeParameter(value, data);
+                // The bounds of a 64-bit integer may be finer than a double.
+                if constexpr (std::is_integral_v<Value>)
+                    if (value < member.min || value > member.max)
+                        refuse();
+            } else
+                decodeParameter(value, data);
         });
     }
 
