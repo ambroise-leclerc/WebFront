@@ -4,7 +4,7 @@
 //
 // WebFront — weblink
 // Role: Named structures on the bridge: the description of the members of a C++ type, which crosses as the tuple of its fields.
-// Thread: worker-safe | Alloc: none
+// Thread: worker-safe | Alloc: zero-hot-path
 // LLM: a structure adds no wire code (ADR-003); keep the order of the fields, it is the contract with the page
 
 // Named structures (#756): an application describes the members of a type once, with bridge::Struct<T>, and the type
@@ -127,6 +127,7 @@ constexpr void forEachField(Object& object, Visitor&& visit) {
     else {
         template for (constexpr auto member : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) {
             if constexpr (std::meta::is_public(member)) {
+                static_assert(!std::meta::is_bit_field(member), "A reflected structure cannot have a public bit-field: use a plain member");
                 using M               = std::remove_cvref_t<decltype(std::declval<T&>().[:member:])>;
                 constexpr auto ranges = std::define_static_array(std::meta::annotations_of_with_type(member, ^^Range));
                 static_assert(ranges.size() <= 1, "bridge::Range is repeated on a member");

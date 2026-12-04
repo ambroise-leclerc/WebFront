@@ -1358,6 +1358,14 @@ private:
                                      + std::to_string(static_cast<std::size_t>(data[1])) + " were given");
         data = data.subspan(2);
         bridge::forEachField(param, [&](const auto& member, auto& value) {
+            // An integer is checked as sent: its conversion drops the fraction, which would bring 10.9 within 1 to 10.
+            if constexpr (std::remove_cvref_t<decltype(member)>::bounded && std::is_integral_v<std::remove_cvref_t<decltype(value)>>)
+                if (data.size() >= 1u + sizeof(double) && static_cast<CodedType>(data[0]) == CodedType::number) {
+                    double sent;
+                    std::copy_n(&data[1], sizeof(sent), reinterpret_cast<std::byte*>(&sent));
+                    if (!(sent >= static_cast<double>(member.min) && sent <= static_cast<double>(member.max)))
+                        throw std::runtime_error("The field " + std::string(member.name) + " of " + name + " is outside its bounds");
+                }
             decodeParameter(value, data);
             if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
                 if (!(value >= member.min && value <= member.max))

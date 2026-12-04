@@ -123,6 +123,23 @@ const Scenario namedStructures{
                     });
                 }
             });
+            then("a fraction beyond the bounds of an integer field is refused, not truncated into them", [&] {
+                for (const double outside : {10.9, 0.5}) {
+                    const auto bytes = wireOf(
+                        tuple<double, string, bool, tuple<double, double>, vector<tuple<double, double>>, map<string, int32_t>, optional<string>>{
+                            outside,
+                            "",
+                            false,
+                            {0, 0},
+                            {},
+                            {},
+                            nullopt
+                    });
+                    requireThrows<runtime_error>([&] {
+                        (readAs<Settings>(bytes));
+                    });
+                }
+            });
             then("a tuple of another number of fields, or a field of another type, is refused", [&] {
                 requireThrows<runtime_error>([&] {
                     (readAs<Point>(wireOf(tuple<double>{1})));

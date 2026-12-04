@@ -70,6 +70,7 @@ app.cppFunction("applySettings", [](const Settings& settings) { /* ... */ });
 
 With C++26 reflection (GCC 16, `-std=c++26 -freflection`) the description is one line: every public non-static data member
 is a field, in declaration order, and `[[=webfront::bridge::Range{1, 10}]]` bounds a numeric member.
+A public bit-field is refused at compile time: use a plain member.
 
 ```cpp
 template <> struct webfront::bridge::Struct<Settings> : Reflected<Settings> { };
