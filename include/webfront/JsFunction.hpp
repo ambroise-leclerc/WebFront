@@ -45,7 +45,9 @@ public:
     /// (zero: no delay), instead of the delay of WebFrontConfig::callTimeout.
     [[nodiscard]] JsFunction timeout(std::chrono::milliseconds limit) const {
         static_assert(!std::is_same_v<Result, detail::IgnoreJsResult>, "A call that ignores its result has no delay: use jsFunction<R>");
-        auto bounded  = *this;
+        auto bounded = *this;
+        if constexpr (requires { WebFront::checkedCallDelay(limit); })
+            static_cast<void>(WebFront::checkedCallDelay(limit));
         bounded.delay = limit;
         return bounded;
     }

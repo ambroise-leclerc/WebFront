@@ -1367,3 +1367,13 @@ const Scenario dOMReadiness{"DOM readiness explains a missing network timer whil
                                 require(app.connectedBrowsers() == 1);
                                 app.shutdown();
                             }};
+
+const Scenario callDelayWithoutTimer{"A call delay is refused when the network provider has no timer", [] {
+                                         then("the configuration is refused before any call is made", [] {
+                                             requireThrows<std::logic_error>([] {
+                                                 const BasicWF<WebFrontNetworkingMock, TestFilesystem> app{
+                                                     WebFrontConfig{.port = "0", .callTimeout = std::chrono::milliseconds(1)}
+                                                 };
+                                             });
+                                         });
+                                     }};

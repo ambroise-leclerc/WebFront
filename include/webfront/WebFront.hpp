@@ -821,7 +821,7 @@ private:
           windowOptions(std::move(config.window)),
           trustLoopbackClients(config.trustLoopbackClients),
           ptyPagesAllowed(config.allowPtyPages),
-          defaultCallTimeout(config.callTimeout),
+          defaultCallTimeout(checkedCallDelay(config.callTimeout)),
           idsCounter(0) {
         // Links are created on the server thread, outside the lock: identifiers are only assigned here.
         httpServer.onUpgrade([this](typename Net::Socket&& socket, const http::UpgradeSpace& resolved) {
@@ -1046,9 +1046,18 @@ public:
         return defaultCallTimeout;
     }
 
+    /// A call delay needs the timer of the network provider: refused before anything is sent when there is none.
+    /// @throws std::logic_error for a positive delay without Net::ResumeAfter
+    static std::chrono::milliseconds checkedCallDelay(std::chrono::milliseconds delay) {
+        if constexpr (!requires(typename Net::Acceptor& acceptor) { Net::ResumeAfter(acceptor, std::chrono::milliseconds(1)); })
+            if (delay > std::chrono::milliseconds::zero())
+                throw std::logic_error("A call delay requires Net::ResumeAfter");
+        return delay;
+    }
+
     /// Starts the delay of the registered call `id` to a browser: it fails with `webfront.timeout` if it is still
     /// unanswered after `delay` (zero or less: no delay). For JsFunction and JsFunctionSender.
-    /// @throws std::logic_error when a delay is asked of a network provider without a timer
+    /// `delay` has passed checkedCallDelay().
     void armCallDeadline(const std::weak_ptr<detail::PendingCalls<Policy>>& calls, msg::CallId id, std::chrono::milliseconds delay) {
         const auto pending = calls.lock();
         if (delay <= std::chrono::milliseconds::zero() || !pending)
@@ -1059,8 +1068,7 @@ public:
             pending->arm(id, [handle] {
                 handle.requestStop();
             });
-        } else
-            throw std::logic_error("A call delay requires Net::ResumeAfter");
+        }
     }
 
     void run() {

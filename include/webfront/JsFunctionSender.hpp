@@ -321,7 +321,9 @@ public:
     /// Calls fail with `webfront.timeout` when the browser has not answered within `limit` of their start (zero: no
     /// delay), instead of the delay of WebFrontConfig::callTimeout.
     [[nodiscard]] JsFunctionSender timeout(std::chrono::milliseconds limit) const {
-        auto bounded  = *this;
+        auto bounded = *this;
+        if constexpr (requires { WebFront::checkedCallDelay(limit); })
+            static_cast<void>(WebFront::checkedCallDelay(limit));
         bounded.delay = limit;
         return bounded;
     }
