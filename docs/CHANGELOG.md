@@ -11,11 +11,13 @@ these entries stays in the GitHub releases and the Git history.
 ## Unreleased
 
 ### Breaking
+- Call and return messages have a 12-byte header with a 32-bit call identifier: a page and a server of different versions no longer understand each other, so a cached `WebFront.js` must be reloaded (#759, ADR-003).
 - An argument or a result of a type the bridge does not carry (an enumeration, a class of yours, a container of `char`) no longer compiles in the C++ encoder, where it was silently left out of the message: convert it to a supported type, such as its number or a `std::string` (#757, `docs/BRIDGE_TYPES.md`).
 - `webFront.list()` no longer refuses numbers, booleans and nested lists, and `null` or `undefined` is sent as an absent value instead of throwing a `TypeError`: a callback that does not take a `std::optional` still rejects the Promise, with `webfront.malformed` (#757, ADR-003).
 - A type that converts to `std::string_view` without being a string is no longer written as text by `info()`, `fail()` and `checkEqual` (it appears as `{?}` without a `Printer`): specialize `webfront::bdd::isString` (or `Printer`) for it (#739, `docs/BDD.md`).
 
 ### Added
+- Bound or abandon a bridge call: `cppFunction(name, {signal, timeout})` stops the C++ `ResultTask`, and `timeout(d)` or `WebFrontConfig::callTimeout` fails a typed C++ call with `webfront.timeout` (#759, ADR-004, `docs/ASYNC_EXECUTION.md`).
 - Pass every container of the standard library through the bridge, in both directions and nested: sequences, sets, maps, their unordered and flat forms, the adaptors, `std::optional`, `std::variant`, `std::expected` and `std::pair`; a container of numbers stays a typed array, and JavaScript sends a `Set` or a `Map` as it is (#757, ADR-003, `docs/BRIDGE_TYPES.md`).
 - Pass your own structures through the bridge by describing their members once with `webfront::bridge::Struct<T>` (one line with C++26 reflection): a structure is the tuple of its fields, nests in containers, refuses a numeric field outside its declared bounds, and `inspect::typescriptDeclaration<T>()` writes its labelled-tuple declaration for `wf check` (#756, ADR-003, `docs/BRIDGE_TYPES.md`).
 - Check the calls of your page against your C++ functions: `wf bindings` writes their TypeScript declarations and `wf check` refuses a stale file (environment 1.3.1). [#755]

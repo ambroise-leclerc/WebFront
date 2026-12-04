@@ -26,6 +26,7 @@
 | 1.19 | 2026-11-05 | Acceptée | Ambroise Leclerc | Les tuples d'un élément de liste s'imbriquent sur 32 niveaux au plus, dans les deux codecs, comptés à la descente ; une liste plus profonde, auparavant acceptée, est refusée (#457, ADR-020). | [c817501](https://github.com/ambroise-leclerc/WebFront/commit/c81750191ff0d1e1e1e8f4b42ee5ef49d0d69d64) |
 | 1.20 | 2026-12-04 | Proposée | Ambroise Leclerc | Conteneurs de la bibliothèque standard (#757) : séquences, ensembles, tables, adaptateurs et `std::mdspan` ; listes imbriquées ; éléments booléens, numériques et absents ; `std::optional` (code `undefined`), `std::variant` et `std::expected` en tuples ; formes unifiées ; éléments de tableau typé choisis par taille et signe. Aucun nouveau code de fil. | Branche `757-std-containers` |
 | 1.21 | 2026-12-04 | Proposée | Ambroise Leclerc | Structures nommées (#756) : un type décrit par `bridge::Struct<T>` (membres listés en C++23, ou réflexion C++26) est encodé comme le tuple de ses champs, sans code de fil ni changement du codec JavaScript ; bornes des champs numériques vérifiées au décodage C++ ; déclaration TypeScript en tuple étiqueté. | Branche `756-named-structs` |
+| 1.22 | 2026-12-04 | Proposée | Ambroise Leclerc | Identifiants d’appel sur 32 bits dans un en-tête de 12 octets (rupture de format, pré-alpha) ; commande `cancelCall` par laquelle le navigateur abandonne un appel ; code réservé `webfront.timeout` (#759). | Branche `759-call-timeout-cancel` |
 
 ## État et chronologie
 
@@ -46,7 +47,16 @@ arguments et corrompu les messages.
 Que soit préservé le protocole binaire de `weblink/Messages.hpp` et de la source `src/WebFront.js`.
 
 Note de renommage (0.4) : la source JavaScript est désormais `js/core/WebFront.js` ; ce déplacement ne modifie pas le protocole décrit ici.
-Les messages d’appel et de retour portent des identifiants de corrélation sur 16 bits.
+Les messages d’appel et de retour portent des identifiants de corrélation sur 32 bits. Leur en-tête compte 12 octets :
+la commande, le nombre de valeurs, deux octets réservés à zéro, l'identifiant (à partir de l'octet 4) et la taille de la
+charge utile (à partir de l'octet 8), les deux entiers dans le boutisme annoncé par la page. La commande `cancelCall` (6)
+est cet en-tête seul, sans valeur ni charge utile, envoyé par le navigateur pour l'appel qu'il abandonne ; un identifiant
+nul, inconnu ou déjà répondu est ignoré, comme un message d'une autre taille.
+
+Les 16 bits d'origine s'épuisaient : un appel annulé réservait le sien jusqu'à une réponse qui pouvait ne jamais venir.
+Le recyclage après un abandon acquitté par l'autre côté a été écarté : il ajoute un message et un état de chaque côté,
+et ne dit rien d'une page qui ne répond plus. Avec 32 bits, le coût est de 4 octets par message ; une identité réservée
+n'est reprise qu'après quatre milliards d'appels sur la même connexion.
 Les types pris en charge sont les scalaires, chaînes, tuples, tableaux numériques typés, `std::bitset<N>`, listes et
 conteneurs de la bibliothèque standard (ci-dessous) ; les objets JavaScript arbitraires et objets DOM ne traversent pas automatiquement le pont.
 
@@ -116,7 +126,7 @@ les deux premiers codes sont inchangés. La longueur compte des octets UTF-8, ja
 caractère multi-octets à cheval sur 65 535 n'est jamais coupé. Les messages d'exception (code `exception`) gardent
 leur longueur sur 16 bits : un message plus long est coupé avant le premier caractère qui ne tient pas entier.
 La seule borne des chaînes est la taille de message de la politique de tampons (`maxMessageSize`, 64 Mio par défaut,
-en-tête de 8 octets compris) : au-delà, C++ lève `std::length_error` à l'encodage sans rien mettre en file
+en-tête de 12 octets compris) : au-delà, C++ lève `std::length_error` à l'encodage sans rien mettre en file
 (le résultat d'un callback rejette alors la Promise), JavaScript lève une `RangeError` avant d'envoyer
 (`maxMessageBytes` du pont, 64 Mio par défaut, à aligner sur une politique qui change la borne), et le récepteur ferme
 la connexion pour un message plus grand que sa propre limite. Un `longString` tronqué ou dont la longueur dépasse les
@@ -128,7 +138,7 @@ pas entier). Un code d'erreur compte 1 à 64 caractères parmi les lettres, chif
 l'émetteur : `webfront::BridgeError(code, message)` en C++, la propriété `code` d'un `Error` en JavaScript. Les codes qui
 commencent par `webfront.` sont **réservés** à WebFront (`webfront.error` générique, `webfront.notFound` fonction
 absente, `webfront.malformed` argument, résultat ou message mal formé, `webfront.disconnected` connexion fermée,
-`webfront.cancelled` travail arrêté) : le constructeur de `BridgeError` les refuse et le pont JavaScript n'envoie un code
+`webfront.cancelled` travail arrêté, `webfront.timeout` délai de réponse dépassé) : le constructeur de `BridgeError` les refuse et le pont JavaScript n'envoie un code
 réservé que pour une erreur qu'il a lui-même produite ou reçue, sinon le code générique. Une exception sans code
 (`std::exception`, `Error` sans `code`, code mal formé) porte `webfront.error`. Un code mal formé reçu est remplacé par
 le code générique. Décodée comme une chaîne, une exception est son message. Un rejet reçu devient un `BridgeError`

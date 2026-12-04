@@ -14,6 +14,7 @@
 | 2.5 | 2026-11-05 | Acceptée | Ambroise Leclerc | Erreurs typées : un rejet porte un code (`BridgeError`, `Error.code`) en plus de son message (#458, ADR-020). | [a51449b](https://github.com/ambroise-leclerc/WebFront/commit/a51449b7bf7796c2e23bddacf11af5ce891335a0) |
 | 2.6 | 2026-11-05 | Acceptée | Ambroise Leclerc | Réponse différée : un callback `cppFunction` peut renvoyer un sender ou un `ResultTask<R>` (#459, ADR-020). | [c817501](https://github.com/ambroise-leclerc/WebFront/commit/c81750191ff0d1e1e1e8f4b42ee5ef49d0d69d64) |
 | 2.7 | 2026-12-04 | Proposée | Ambroise Leclerc | Les arguments et résultats des appels s'étendent aux conteneurs de la bibliothèque standard, à `std::optional`, `std::variant` et `std::expected` (ADR-003 1.20, #757) ; les signatures TypeScript du registre les décrivent. | Branche `757-std-containers` |
+| 2.8 | 2026-12-04 | Proposée | Ambroise Leclerc | Délai de réponse optionnel dans les deux sens (`webfront.timeout`), abandon d’un appel JavaScript par `AbortSignal` avec arrêt du `ResultTask` C++, identifiants sur 32 bits (#759, ADR-003 1.22). | Branche `759-call-timeout-cancel` |
 
 ## État et chronologie
 
@@ -47,19 +48,25 @@ rejette la Promise avec un `Error` dont `code` vaut ce code ; une Promise JavaSc
 `BridgeError` au `get()` du futur et au sender, dont `code()` donne le code. Une exception ordinaire garde son message et
 le code générique `webfront.error`. Les codes `webfront.notFound` (fonction absente), `webfront.malformed` (argument ou
 résultat mal formé), `webfront.disconnected` (connexion fermée, y compris pour un appel sur un pont non connecté) et
-`webfront.cancelled` sont réservés à WebFront et distincts de ceux des applications, qui ne peuvent ni les construire
+`webfront.cancelled` et `webfront.timeout` (délai dépassé, connexion ouverte) sont réservés à WebFront et distincts de ceux des applications, qui ne peuvent ni les construire
 (`std::invalid_argument`) ni les envoyer depuis JavaScript.
 Un callback qui renvoie un sender, un `webfront::ResultTask<R>` (`ex::task<R>`) ou `ResultTask<void>`, répond quand il
 se termine : la Promise se résout avec la valeur encodée, se rejette s'il échoue (message et code) et, s'il se termine
 arrêté sans que l'appel l'ait été, avec `webfront.cancelled`. Le travail est possédé par la portée du serveur et par la
 connexion : la fermeture de la connexion demande son arrêt et écarte la réponse tardive sans rien envoyer, l'arrêt de
 l'application l'arrête et le joint. La réponse est émise sur le contexte du serveur. Plusieurs appels différés d'une
-connexion sont simultanés, chacun identifié par l'identifiant sur 16 bits que choisit JavaScript (au plus 65 535 en
-vol : au-delà, `Too many outstanding WebFront calls` rejette côté navigateur) ; un identifiant déjà en vol est une violation du protocole (les appels du navigateur n'en réutilisent jamais) : à la réception, pour toute
+connexion sont simultanés, chacun identifié par l'identifiant sur 32 bits que choisit JavaScript ; un identifiant déjà en vol est une violation du protocole (les appels du navigateur n'en réutilisent jamais) : à la réception, pour toute
 fonction, l'appel est écarté sans être exécuté et sans réponse, car une réponse portant cet identifiant pourrait régler la Promise
 du premier appel, et la réponse différée de celui-ci un appel ultérieur qui le réutiliserait. Une exception levée avant le retour du
-sender rejette aussitôt. Aucun délai automatique : un sender qui ne se termine jamais laisse la Promise en attente
-jusqu'à la déconnexion.
+sender rejette aussitôt.
+
+**Délais et abandon.** Aucun délai par défaut. De JavaScript vers C++, `webFront.cppFunction(nom, {signal, timeout})` et
+la propriété `webFront.defaultTimeout` bornent l'attente : au signal, la Promise rejette avec sa raison (`AbortError` par
+défaut) ; au délai, avec un `Error` de code `webfront.timeout`. Dans les deux cas le navigateur envoie `cancelCall`, qui
+demande l'arrêt de la tâche de cet appel seul : elle ne répond plus. Un callback synchrone déjà lancé va à son terme et sa
+réponse est ignorée. Un signal déjà abandonné n'envoie rien. De C++ vers JavaScript, `WebFrontConfig::callTimeout` et
+`timeout(d)` sur `jsFunction<R>` ou `jsFunctionSender<R>` font échouer le futur ou le sender avec `webfront.timeout` ; la
+fonction JavaScript continue et sa réponse tardive est écartée. L'appel C++ non typé n'a rien à attendre.
 Les callbacks enregistrés sont possédés par le stockage de l’application. Les signatures
 ordinaires sont déduites ; les lambdas génériques et opérateurs surchargés utilisent
 `cppFunction<R, Args...>` explicitement.
@@ -75,8 +82,8 @@ ordinaires sont déduites ; les lambdas génériques et opérateurs surchargés 
 
 - **Bénéfice :** erreurs et résultats observables sans imposer un seul style C++.
 - **Coût accepté :** plusieurs formes d’API et gestion obligatoire des rejets JavaScript.
-- **Risque :** attente sans fin d’une fonction qui ne répond pas ; il n’existe ni délai de réponse
-  automatique ni accusé de livraison par écriture. Une déconnexion termine les appels pendants.
+- **Risque :** sans délai configuré, attente sans fin d’une fonction qui ne répond pas ; il n’existe pas
+  d’accusé de livraison par écriture. Une déconnexion termine les appels pendants.
 
 ## Prescriptions d’implémentation et de génération de code
 

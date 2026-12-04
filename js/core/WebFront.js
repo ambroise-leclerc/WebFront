@@ -747,20 +747,20 @@
                 clearTimeout(timer);
                 signal?.removeEventListener("abort", aborted);
             };
-            const abandon = reason => {
+            const abandon = (reason, outcome) => {
                 if (this.pendingCalls.get(callId) !== pending)
                     return;
                 this.pendingCalls.delete(callId);
                 this.highestAbandonedCallId = Math.max(this.highestAbandonedCallId, callId);
                 this.sendCancel(callId);
-                pending.reject(reason);
+                pending.reject(reason, outcome);  // an inspector tells an expired call from a cancelled one
             };
-            const aborted = () => abandon(signal.reason);
+            const aborted = () => abandon(signal.reason, "cancelled");
             pending.resolve = value => { release(); resolve(value); };
-            pending.reject = error => { release(); reject(error); };
+            pending.reject = (error, outcome) => { release(); reject(error, outcome); };
             signal?.addEventListener("abort", aborted, {once: true});
             if (timeout > 0)
-                timer = setTimeout(() => abandon(bridgeError(BridgeCode.timeout, `The call to ${pending.name} timed out after ${timeout} ms`)), timeout);
+                timer = setTimeout(() => abandon(bridgeError(BridgeCode.timeout, `The call to ${pending.name} timed out after ${timeout} ms`), "expired"), timeout);
         }
 
         sendCancel(callId) {

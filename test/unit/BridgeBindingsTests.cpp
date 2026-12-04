@@ -91,7 +91,8 @@ const Scenario registryBindings{
                        "\ninterface WebFrontBridge {\n"
                        "    readonly ready: Promise<void>;\n"
                        "    readonly bound: Promise<void>;\n"
-                       "    cppFunction<K extends keyof CppFunctions>(name: K): CppFunctions[K];\n"
+                       "    cppFunction<K extends keyof CppFunctions>(name: K, options?: { signal?: AbortSignal; timeout?: number }): CppFunctions[K];\n"
+                       "    defaultTimeout: number;\n"
                        "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
                        "}\n"
                        "\ndeclare const webFront: WebFrontBridge;\n"});

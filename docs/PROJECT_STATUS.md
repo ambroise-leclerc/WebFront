@@ -173,10 +173,10 @@ are retained for investigation; diagnostics alone do not establish a correction.
   headers and lone scalars of a list by its `functionCallBufferSize`. See [bridge types](BRIDGE_TYPES.md) and
   [ADR-003](adr/ADR-003-protocole-binaire-et-bornes.md).
 - `webfront::Task`, `app.spawn` / `ui.spawn` and `TaskHandle` provide owned coroutine lifetime
-  and individual cancellation. Typed senders support local cancellation; futures and JavaScript
-  Promises do not expose it. Already-dispatched JavaScript continues running. Cancelled calls
-  reserve their 16-bit IDs until reply or disconnection; enough outstanding calls exhaust IDs.
-  There is no automatic call timeout. See [asynchronous execution](ASYNC_EXECUTION.md).
+  and individual cancellation. Typed senders support local cancellation, JavaScript Promises an
+  `AbortSignal` that stops the C++ `ResultTask`; futures have none. Already-dispatched JavaScript and
+  synchronous callbacks continue running. Calls have no delay unless one is set (`timeout`,
+  `WebFrontConfig::callTimeout`, `webFront.defaultTimeout`). See [asynchronous execution](ASYNC_EXECUTION.md).
 - HTTP serves one request per socket; WebSocket connections remain open. Accepted stdnet sockets
   enable `TCP_NODELAY`. Gzip fallback has bounded decoding, cache retention and worker admission;
   reads from filesystem providers remain synchronous on the I/O context. See [HTTP assets](HTTP_ASSETS.md).
