@@ -24,6 +24,7 @@
 | 1.17 | 2026-11-05 | Acceptée | Ambroise Leclerc | Listes homogènes de chaînes, de tuples, de tableaux typés et de bitsets : code `list` à nombre d'éléments sur 32 bits (#457, ADR-020). | [a51449b](https://github.com/ambroise-leclerc/WebFront/commit/a51449b7bf7796c2e23bddacf11af5ce891335a0) |
 | 1.18 | 2026-11-05 | Acceptée | Ambroise Leclerc | Erreurs typées : le code `exception` porte un code d'erreur avant son message (#458, ADR-020, ADR-004). | [a51449b](https://github.com/ambroise-leclerc/WebFront/commit/a51449b7bf7796c2e23bddacf11af5ce891335a0) |
 | 1.19 | 2026-11-05 | Acceptée | Ambroise Leclerc | Les tuples d'un élément de liste s'imbriquent sur 32 niveaux au plus, dans les deux codecs, comptés à la descente ; une liste plus profonde, auparavant acceptée, est refusée (#457, ADR-020). | [c817501](https://github.com/ambroise-leclerc/WebFront/commit/c81750191ff0d1e1e1e8f4b42ee5ef49d0d69d64) |
+| 1.20 | 2026-12-04 | Proposée | Ambroise Leclerc | Conteneurs de la bibliothèque standard (#757) : séquences, ensembles, tables, adaptateurs et `std::mdspan` ; listes imbriquées ; éléments booléens, numériques et absents ; `std::optional` (code `undefined`), `std::variant` et `std::expected` en tuples ; formes unifiées ; éléments de tableau typé choisis par taille et signe. Aucun nouveau code de fil. | Branche `757-std-containers` |
 
 ## État et chronologie
 
@@ -45,29 +46,57 @@ Que soit préservé le protocole binaire de `weblink/Messages.hpp` et de la sour
 
 Note de renommage (0.4) : la source JavaScript est désormais `js/core/WebFront.js` ; ce déplacement ne modifie pas le protocole décrit ici.
 Les messages d’appel et de retour portent des identifiants de corrélation sur 16 bits.
-Les types pris en charge sont les scalaires, chaînes, tuples, tableaux numériques typés, `std::bitset<N>` et listes
-(ci-dessous) ; les objets JavaScript arbitraires et objets DOM ne traversent pas automatiquement le pont.
+Les types pris en charge sont les scalaires, chaînes, tuples, tableaux numériques typés, `std::bitset<N>`, listes et
+conteneurs de la bibliothèque standard (ci-dessous) ; les objets JavaScript arbitraires et objets DOM ne traversent pas automatiquement le pont.
 
 Une **liste** (code `list`, 20) est le code, un nombre d'éléments sur 32 bits, puis ces éléments encodés chacun avec
-son code habituel. C++ : `std::vector<E>` où `E` est une chaîne, un `std::tuple`, un tableau typé (`std::vector` ou
-`std::array` de nombres) ou un `std::bitset` ; un `std::vector` de nombres reste un tableau typé et `std::vector<bool>`
-n'est pas pris en charge. JavaScript : un tableau de chaînes, de tableaux typés ou de tuples de même forme, que `webFront.list(éléments)`
-marque pour l'envoi (une liste de nombres ou de booléens est refusée : les nombres vont en tableau typé) ; une liste reçue arrive comme un `Array`. Un tableau JavaScript ordinaire reste un tuple
-(éléments de types quelconques, 255 au plus) ; une destination `std::vector` accepte aussi un tuple, ce qui permet
-d'envoyer un court tableau sans le marquer. Les éléments d'une liste ont tous la **même forme** : même famille de
-chaîne (`smallString`, `string` et `longString` sont une forme), même type de tableau typé (le `Uint8Array` court et
-le régulier sont une forme), même arité et mêmes formes de champs pour les tuples. Le décodeur C++ le vérifie en
-décodant chaque élément dans le type de la destination ; le décodeur et l'encodeur JavaScript comparent les formes. Les
-**listes ne s'imbriquent pas**, ni directement ni dans un tuple élément : un `std::vector<std::vector<std::string>>`
-est refusé à la compilation, une telle liste reçue ou envoyée par JavaScript est rejetée ; une liste dans un tuple de
-premier niveau (une page de résultats et son curseur) est permise. Un élément ne peut pas être une exception. Les tuples s'imbriquent sur **32 niveaux au plus** dans un élément de liste, dans
-les deux codecs : le décodeur C++ et le codec JavaScript refusent le 33e niveau, l'encodeur C++ le refuse à la compilation
-(`maxListTupleDepth`) et l'encodeur JavaScript par une `TypeError` ; la borne protège la pile, que les décodeurs récursifs
-parcourent.
+son code habituel. Depuis la version 1.20, tout **conteneur de la bibliothèque standard** traverse le pont, sans nouveau
+code de fil ([`docs/BRIDGE_TYPES.md`](../BRIDGE_TYPES.md) donne la table complète) :
+
+- un conteneur de **nombres** (`std::vector`, `std::array`, `std::span`, `std::deque`, `std::list`, `std::forward_list`,
+  `std::set`, `std::unordered_set`…) est un **tableau typé**, dont le code suit la taille et le signe de l'élément
+  (`long long` voyage comme `std::int64_t`) ; un conteneur contigu est emprunté par la trame, un autre est copié ;
+- tout autre conteneur est une **liste** : chaînes, booléens (`std::vector<bool>`), tuples, tableaux typés, bitsets,
+  valeurs facultatives, unions et **autres listes** ; les listes s'imbriquent ;
+- une **table** (`std::map`, `std::unordered_map`, `std::multimap`, `std::flat_map`…) est la liste de ses entrées,
+  chacune un tuple (clé, valeur) ; un **ensemble** est la liste de ses clés. Au décodage, une clé répétée est refusée
+  par un conteneur à clés uniques et gardée par un multi-conteneur ;
+- `std::pair` est un tuple de deux champs ;
+- `std::optional<T>` vide et `std::monostate` sont le code `undefined` (0), jusque-là sans usage ; une valeur présente est
+  encodée comme `T`. JavaScript envoie `null` ou `undefined` et reçoit `null`. Une destination qui n'est pas facultative
+  refuse ce code ;
+- `std::variant<A, B…>` est le tuple (indice de l'alternative, valeur), `std::expected<T, E>` le tuple (booléen, valeur
+  ou erreur), la valeur d'un `std::expected<void, E>` étant `undefined` ;
+- `std::stack` et `std::queue` sont leur conteneur ; `std::priority_queue` est encodée dans l'ordre où elle serait
+  dépilée ;
+- un `std::mdspan` de nombres, contigu en ordre ligne par ligne, est le tuple (tableau typé des éléments, `Uint32Array`
+  des dimensions), en encodage seulement.
+
+JavaScript : `webFront.list(éléments)` marque un tableau pour l'envoi en liste ; un `Set` est envoyé comme la liste de
+ses valeurs et une `Map` comme celle de ses entrées ; une liste reçue arrive comme un `Array` (une table comme un
+`Array` de `[clé, valeur]`, que `new Map(...)` accepte). Un tableau JavaScript ordinaire reste un tuple (éléments de
+types quelconques, 255 au plus) ; une destination conteneur accepte aussi un tuple, ce qui permet d'envoyer un court
+tableau sans le marquer. Une destination conteneur de nombres accepte un tableau typé du bon type ou une liste de
+nombres.
+
+Les éléments d'une liste ont des **formes qui s'accordent** : même famille de chaîne (`smallString`, `string` et
+`longString` sont une forme), même type de tableau typé (le `Uint8Array` court et le régulier sont une forme), même
+arité et formes de champs qui s'accordent pour les tuples, formes d'éléments qui s'accordent pour les listes. Une valeur
+absente s'accorde avec toute forme et une liste vide avec toute liste. Les deux codecs unifient les formes, à l'envoi
+(JavaScript) comme à la réception ; conséquence : les éléments d'une liste de `std::variant` doivent porter des
+alternatives de même forme. Un élément ne peut pas être une exception. Tuples et listes s'imbriquent sur **32 niveaux
+au plus** dans un élément de liste, dans les deux codecs : le décodeur C++ et le codec JavaScript refusent le 33e niveau,
+l'encodeur C++ le refuse à la compilation (`maxListTupleDepth`, `wire_depth`) et l'encodeur JavaScript par une
+`TypeError` ; la borne protège la pile, que les décodeurs récursifs parcourent.
+Un type que le pont ne transporte pas échoue **à la compilation** de l'encodeur (`static_assert`), au lieu de n'être pas
+encodé ; une plage qui calcule ses éléments (une vue qui rend des valeurs) est refusée de même, car la trame emprunte ce
+qu'elle encode.
 Bornes : la taille de message ; un nombre d'éléments supérieur au nombre d'octets restants est rejeté avant toute
-allocation ; une liste tronquée ou hétérogène est rejetée. L'encodeur C++ place l'en-tête de chaque élément dans le
-tampon de la politique (`functionCallBufferSize`, 32 Kio par défaut, soit de 10 000 à 16 000 chaînes) : une liste plus
-longue lève `http::BufferOverflowException`, que les services pagineront ou dont ils agrandiront la politique.
+allocation, à chaque niveau d'imbrication ; une liste tronquée ou hétérogène est rejetée. L'encodeur C++ place l'en-tête
+de chaque élément, et chaque booléen ou nombre isolé, dans le tampon de la politique (`functionCallBufferSize`, 32 Kio
+par défaut, soit de 10 000 à 16 000 chaînes, ou environ 3 600 nombres facultatifs) : une liste plus longue lève
+`http::BufferOverflowException`, que les services pagineront ou dont ils agrandiront la politique. Les nombres d'un
+tableau typé n'occupent pas ce tampon.
 
 Une chaîne de 255 octets au plus est un `smallString` (longueur sur 8 bits), de 256 à 65 535 octets un `string`
 (16 bits), de 65 536 octets et plus un `longString` (code 19, longueur sur 32 bits) que l'encodeur choisit seul ;

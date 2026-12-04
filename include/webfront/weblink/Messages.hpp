@@ -20,14 +20,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <memory>
+#include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace webfront::msg {
@@ -67,7 +74,7 @@ enum class CodedType : uint8_t {
     arrayDouble,   // opcode + 4 bytes size,
     tuple,         // opcode + 1 byte for number of parameters which constitute the tuple
     longString,    // opcode + 4 bytes size: strings of 65536 bytes or more
-    list,          // opcode + 4 bytes element count, then that many values of one shape (no list inside)
+    list,          // opcode + 4 bytes element count, then that many values of one shape
 };
 
 inline std::string_view toString(CodedType t) {
@@ -136,6 +143,39 @@ template <typename T>
 inline constexpr bool is_tuple_v = is_tuple<T>::value;
 
 template <typename T>
+struct is_pair : std::false_type { };
+template <typename A, typename B>
+struct is_pair<std::pair<A, B>> : std::true_type { };
+template <typename T>
+inline constexpr bool is_pair_v = is_pair<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+struct is_optional : std::false_type { };
+template <typename T>
+struct is_optional<std::optional<T>> : std::true_type { };
+template <typename T>
+inline constexpr bool is_optional_v = is_optional<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+struct is_variant : std::false_type { };
+template <typename... T>
+struct is_variant<std::variant<T...>> : std::true_type { };
+template <typename T>
+inline constexpr bool is_variant_v = is_variant<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+struct is_expected : std::false_type { };
+template <typename T, typename E>
+struct is_expected<std::expected<T, E>> : std::true_type { };
+template <typename T>
+inline constexpr bool is_expected_v = is_expected<std::remove_cvref_t<T>>::value;
+
+template <typename T>
+inline constexpr bool is_character_v = std::is_same_v<std::remove_cv_t<T>, char> || std::is_same_v<std::remove_cv_t<T>, wchar_t>
+                                       || std::is_same_v<std::remove_cv_t<T>, char8_t> || std::is_same_v<std::remove_cv_t<T>, char16_t>
+                                       || std::is_same_v<std::remove_cv_t<T>, char32_t>;
+
+template <typename T>
 struct is_bitset : std::false_type { };
 
 template <std::size_t N>
@@ -144,12 +184,16 @@ struct is_bitset<std::bitset<N>> : std::true_type { };
 template <typename T>
 inline constexpr bool is_bitset_v = is_bitset<std::remove_cvref_t<T>>::value;
 
+/// The element of a typed array: an integer of 8 to 64 bits (neither bool nor a character type) or a float or a double.
+/// Its wire code follows its size and signedness, so `long` or `std::size_t` travel like the fixed-width type of their size.
+template <typename T, bool = std::is_arithmetic_v<T>>
+struct is_numeric_array_element : std::false_type { };
 template <typename T>
-inline constexpr bool is_numeric_array_element_v = std::is_same_v<std::remove_cv_t<T>, std::uint8_t> || std::is_same_v<std::remove_cv_t<T>, std::int8_t>
-                                                   || std::is_same_v<std::remove_cv_t<T>, std::uint16_t> || std::is_same_v<std::remove_cv_t<T>, std::int16_t>
-                                                   || std::is_same_v<std::remove_cv_t<T>, std::uint32_t> || std::is_same_v<std::remove_cv_t<T>, std::int32_t>
-                                                   || std::is_same_v<std::remove_cv_t<T>, std::uint64_t> || std::is_same_v<std::remove_cv_t<T>, std::int64_t>
-                                                   || std::is_same_v<std::remove_cv_t<T>, float> || std::is_same_v<std::remove_cv_t<T>, double>;
+struct is_numeric_array_element<T, true>
+    : std::bool_constant<(std::is_integral_v<T> && !std::is_same_v<std::remove_cv_t<T>, bool> && !is_character_v<T> && sizeof(T) <= 8)
+                         || std::is_same_v<std::remove_cv_t<T>, float> || std::is_same_v<std::remove_cv_t<T>, double>> { };
+template <typename T>
+inline constexpr bool is_numeric_array_element_v = is_numeric_array_element<T>::value;
 
 template <typename T>
 struct numeric_array_traits {
@@ -204,39 +248,115 @@ inline constexpr bool is_std_array_v = is_std_array<std::remove_cvref_t<T>>::val
 template <typename T>
 inline constexpr bool is_string_like_v = std::is_same_v<std::remove_cvref_t<T>, std::string> || std::is_same_v<std::remove_cvref_t<T>, std::string_view>;
 
+/// std::stack, std::queue and std::priority_queue: they hold a container and give no iteration.
+template <typename T>
+concept container_adaptor = requires {
+    typename T::container_type;
+    typename T::value_type;
+} && !std::ranges::range<T>;
+
+template <typename T>
+concept priority_adaptor = container_adaptor<T> && requires { typename T::value_compare; };
+
+/// Reads the protected container and comparison of an adaptor, which the standard gives to derived classes.
+template <typename Adaptor>
+struct adaptor_access : Adaptor {
+    [[nodiscard]] static const typename Adaptor::container_type& container(const Adaptor& adaptor) {
+        return adaptor.*(&adaptor_access::c);
+    }
+    [[nodiscard]] static const auto& compare(const Adaptor& adaptor) {
+        return adaptor.*(&adaptor_access::comp);
+    }
+};
+
+/// A std::mdspan, recognized by its interface so that <mdspan> is not required of every standard library.
+template <typename T>
+concept mdspan_like = requires(const T& view) {
+    typename T::element_type;
+    typename T::extents_type;
+    { T::rank() } -> std::convertible_to<std::size_t>;
+    view.data_handle();
+    view.extent(std::size_t{});
+    view.stride(std::size_t{});
+    { view.is_exhaustive() } -> std::convertible_to<bool>;
+} && !std::ranges::range<T>;
+
+/// A range of the standard library that the bridge carries as a typed array (numbers) or as a list (anything else):
+/// sequence, associative and unordered containers, their flat forms, spans and views. Strings and bitsets have their own encoding.
+template <typename T>
+concept bridge_range = std::ranges::forward_range<const std::remove_cvref_t<T>&> && !is_string_like_v<T> && !is_bitset_v<T>
+                       && !(std::is_array_v<std::remove_cvref_t<T>> && is_character_v<std::remove_all_extents_t<std::remove_cvref_t<T>>>);
+
+template <typename T>
+using bridge_range_element_t = std::remove_cv_t<std::ranges::range_value_t<const std::remove_cvref_t<T>&>>;
+
+/// What an element of a container decodes into: its value type, the key of a map entry made assignable.
+template <typename V>
+struct decoded_element {
+    using type = V;
+};
+template <typename A, typename B>
+struct decoded_element<std::pair<const A, B>> {
+    using type = std::pair<A, B>;
+};
+template <typename T>
+using container_element_t = typename decoded_element<typename std::remove_cvref_t<T>::value_type>::type;
+
+/// A container the bridge can fill: a std::array, or a range with push_back, insert_after (std::forward_list) or insert.
+template <typename T>
+concept decodable_container = bridge_range<T> && std::default_initializable<T> && requires { typename T::value_type; }
+                              && (is_std_array_v<T> || requires(T& container, container_element_t<T> element) { container.push_back(std::move(element)); }
+                                  || requires(T& container, container_element_t<T> element) { container.insert_after(container.before_begin(), std::move(element)); }
+                                  || requires(T& container, container_element_t<T> element) { container.insert(std::move(element)); });
+
+/// Whether the reference type of a range designates objects that outlive the iteration: a reference, or a pair or tuple
+/// of references.
+template <typename Reference>
+struct lends_elements : std::is_lvalue_reference<Reference> { };
+template <typename... T>
+struct lends_elements<std::tuple<T...>> : std::bool_constant<(std::is_lvalue_reference_v<T> && ...)> { };
+template <typename A, typename B>
+struct lends_elements<std::pair<A, B>> : std::bool_constant<std::is_lvalue_reference_v<A> && std::is_lvalue_reference_v<B>> { };
+template <typename Reference>
+inline constexpr bool lends_elements_v = lends_elements<Reference>::value;
+
+/// A list is a range whose elements are not numbers (a range of numbers is a typed array): strings, booleans, tuples, typed
+/// arrays, bitsets, optionals, variants and other lists.
 template <typename T>
 struct is_list : std::false_type { };
-
-/// A list is a std::vector whose elements are not scalars (a vector of numbers is a typed array): strings, tuples, typed
-/// arrays and bitsets. Lists do not nest, neither directly nor inside a tuple that is an element.
+template <bridge_range T>
+struct is_list<T> : std::bool_constant<!is_numeric_array_element_v<bridge_range_element_t<T>>> { };
 template <typename T>
 inline constexpr bool is_list_v = is_list<std::remove_cvref_t<T>>::value;
 
-template <typename T>
-struct contains_list : std::bool_constant<is_list_v<T>> { };
-template <typename... T>
-struct contains_list<std::tuple<T...>> : std::bool_constant<(contains_list<std::remove_cvref_t<T>>::value || ...)> { };
-template <typename T>
-inline constexpr bool contains_list_v = contains_list<std::remove_cvref_t<T>>::value;
-
-/// Tuples nest at most this deep inside a list element, in both codecs (ADR-003): the decoders walk an element recursively,
-/// and a browser must not exhaust the stack with a few hundred KiB of tuple headers.
+/// Tuples and lists nest at most this deep inside a list element, in both codecs (ADR-003): the decoders walk an element
+/// recursively, and a browser must not exhaust the stack with a few hundred KiB of headers.
 inline constexpr std::size_t maxListTupleDepth = 32;
 
+/// How deep the tuples and lists of a type nest on the wire: 0 for a scalar, a string or a typed array.
 template <typename T>
-struct tuple_depth : std::integral_constant<std::size_t, 0> { };
+struct wire_depth : std::integral_constant<std::size_t, 0> { };
+template <typename T>
+inline constexpr std::size_t wire_depth_v = wire_depth<std::remove_cvref_t<T>>::value;
 template <typename... T>
-struct tuple_depth<std::tuple<T...>> : std::integral_constant<std::size_t, 1 + std::max({std::size_t{0}, tuple_depth<std::remove_cvref_t<T>>::value...})> { };
+struct wire_depth<std::tuple<T...>> : std::integral_constant<std::size_t, 1 + std::max({std::size_t{0}, wire_depth_v<T>...})> { };
+template <typename A, typename B>
+struct wire_depth<std::pair<A, B>> : std::integral_constant<std::size_t, 1 + std::max(wire_depth_v<A>, wire_depth_v<B>)> { };
 template <typename T>
-inline constexpr std::size_t tuple_depth_v = tuple_depth<std::remove_cvref_t<T>>::value;
+struct wire_depth<std::optional<T>> : std::integral_constant<std::size_t, wire_depth_v<T>> { };
+template <typename... T>
+struct wire_depth<std::variant<T...>> : std::integral_constant<std::size_t, 1 + std::max({std::size_t{0}, wire_depth_v<T>...})> { };
+template <typename T, typename E>
+struct wire_depth<std::expected<T, E>> : std::integral_constant<std::size_t, 1 + std::max(wire_depth_v<T>, wire_depth_v<E>)> { };
+template <bridge_range T>
+struct wire_depth<T>
+    : std::integral_constant<std::size_t, is_numeric_array_element_v<bridge_range_element_t<T>> ? 0 : 1 + wire_depth_v<bridge_range_element_t<T>>> { };
+template <container_adaptor T>
+struct wire_depth<T> : std::integral_constant<std::size_t, wire_depth_v<typename T::container_type>> { };
 
+/// The former name of wire_depth for tuples.
 template <typename T>
-struct is_list_element : std::bool_constant<is_string_like_v<T> || is_tuple_v<T> || is_bitset_v<T> || is_numeric_array_v<T>> { };
-template <typename T>
-inline constexpr bool is_list_element_v = is_list_element<std::remove_cvref_t<T>>::value;
-
-template <typename E, typename Allocator>
-struct is_list<std::vector<E, Allocator>> : std::bool_constant<is_list_element_v<E> && !std::is_same_v<E, bool>> { };
+inline constexpr std::size_t tuple_depth_v = wire_depth_v<T>;
 
 /// The numeric array opcodes form one contiguous run, so membership is a range test rather than a
 /// case per element type. The asserts below pin the two ends against an accidental reordering.
@@ -252,28 +372,22 @@ constexpr bool isNumericArrayCode(CodedType type) {
 template <typename T>
 consteval CodedType numericArrayCode() {
     using Element = std::remove_cv_t<T>;
-    if constexpr (std::is_same_v<Element, std::uint8_t>)
-        return CodedType::arrayU8;
-    else if constexpr (std::is_same_v<Element, std::int8_t>)
-        return CodedType::array8;
-    else if constexpr (std::is_same_v<Element, std::uint16_t>)
-        return CodedType::arrayU16;
-    else if constexpr (std::is_same_v<Element, std::int16_t>)
-        return CodedType::array16;
-    else if constexpr (std::is_same_v<Element, std::uint32_t>)
-        return CodedType::arrayU32;
-    else if constexpr (std::is_same_v<Element, std::int32_t>)
-        return CodedType::array32;
-    else if constexpr (std::is_same_v<Element, std::uint64_t>)
-        return CodedType::arrayU64;
-    else if constexpr (std::is_same_v<Element, std::int64_t>)
-        return CodedType::array64;
-    else if constexpr (std::is_same_v<Element, float>)
+    static_assert(is_numeric_array_element_v<Element>, "Unsupported WebFront numeric array element type");
+    if (std::is_same_v<Element, float>)
         return CodedType::arrayFloat;
-    else if constexpr (std::is_same_v<Element, double>)
+    if (std::is_same_v<Element, double>)
         return CodedType::arrayDouble;
-    else
-        static_assert(!sizeof(T), "Unsupported WebFront numeric array element type");
+    const bool isSigned = std::is_signed_v<Element>;
+    switch (sizeof(Element)) {
+        case 1:
+            return isSigned ? CodedType::array8 : CodedType::arrayU8;
+        case 2:
+            return isSigned ? CodedType::array16 : CodedType::arrayU16;
+        case 4:
+            return isSigned ? CodedType::array32 : CodedType::arrayU32;
+        default:
+            return isSigned ? CodedType::array64 : CodedType::arrayU64;
+    }
 }
 
 template <typename T>
@@ -371,6 +485,8 @@ protected:
     size_t                                                encodeBufferIndex = 0;
     // Packed bytes must outlive encodeParameter and remain stable as later parameters are added.
     std::vector<std::vector<std::uint8_t>> packedBitsets;
+    // The numbers of a range that is not contiguous, and the extents of an mdspan, copied so that the frame can borrow them.
+    std::vector<std::vector<std::byte>> copiedArrays;
     friend class MessageBase<Derived>;
 
     template <std::size_t N, typename WebSocketFrame>
@@ -441,6 +557,16 @@ protected:
         incrementPayloadSize(1);
     }
 
+    /// The absence of a value: an empty std::optional, std::monostate, the value of a std::expected<void, E>.
+    template <typename WebSocketFrame>
+    void encodeUndefined(WebSocketFrame& frame) {
+        if (encodeBufferIndex + 1 > buffer.size())
+            throw http::BufferOverflowException("FunctionCall encode buffer overflow");
+        frame.addBuffer(std::span(&buffer[encodeBufferIndex], 1));
+        buffer[encodeBufferIndex++] = static_cast<std::byte>(msg::CodedType::undefined);
+        incrementPayloadSize(1);
+    }
+
     template <typename WebSocketFrame>
     void encodeNumber(double number, WebSocketFrame& frame) {
         using namespace std;
@@ -499,31 +625,121 @@ protected:
     /// Encodes a typed array: its header, then its elements copied by reference into the frame.
     template <typename Array, typename WebSocketFrame>
     void encodeNumericArray(const Array& value, WebSocketFrame& frame) {
-        using Element           = std::remove_cv_t<numeric_array_element_t<Array>>;
-        const auto elementCount = value.size();
+        using Element = std::remove_cv_t<numeric_array_element_t<Array>>;
+        encodeNumericElements<Element>(reinterpret_cast<const std::byte*>(value.data()), value.size(), frame);
+    }
+
+    /// The header of a typed array of `elementCount` elements of type Element, then the bytes at `bytes`, which the frame borrows.
+    template <typename Element, typename WebSocketFrame>
+    void encodeNumericElements(const std::byte* bytes, std::size_t elementCount, WebSocketFrame& frame) {
         if (elementCount > std::numeric_limits<std::uint32_t>::max())
             throw std::length_error("WebFront arrays cannot exceed 4294967295 elements");
         if (elementCount > std::numeric_limits<std::size_t>::max() / sizeof(Element))
             throw std::length_error("WebFront array byte size overflow");
 
-        if constexpr (std::is_same_v<Element, std::uint8_t>) {
-            constexpr auto extent = numeric_array_traits<std::remove_cvref_t<Array>>::extent;
-            if constexpr (extent == std::dynamic_extent) {
-                if (elementCount < 256)
-                    encodeTypeHeader(CodedType::smallArrayU8, static_cast<std::uint8_t>(elementCount), frame);
-                else
-                    encodeTypeHeader(CodedType::arrayU8, static_cast<std::uint32_t>(elementCount), frame);
-            } else if constexpr (extent < 256)
-                encodeTypeHeader(CodedType::smallArrayU8, static_cast<std::uint8_t>(elementCount), frame);
-            else
-                encodeTypeHeader(CodedType::arrayU8, static_cast<std::uint32_t>(elementCount), frame);
-        } else
+        if (numericArrayCode<Element>() == CodedType::arrayU8 && elementCount < 256)
+            encodeTypeHeader(CodedType::smallArrayU8, static_cast<std::uint8_t>(elementCount), frame);
+        else
             encodeTypeHeader(numericArrayCode<Element>(), static_cast<std::uint32_t>(elementCount), frame);
 
         const auto byteCount = elementCount * sizeof(Element);
         reservePayload(byteCount);  // its header was counted by encodeTypeHeader
-        frame.addBuffer(std::span(reinterpret_cast<const std::byte*>(value.data()), byteCount));
+        frame.addBuffer(std::span(bytes, byteCount));
         incrementPayloadSize(byteCount);
+    }
+
+    /// Encodes the numbers of a range that is not contiguous (a std::deque, a std::set, a view): copied, then sent as a typed array.
+    template <typename Range, typename WebSocketFrame>
+    void encodeCopiedNumbers(const Range& range, WebSocketFrame& frame) {
+        using Element = bridge_range_element_t<Range>;
+        auto& bytes   = copiedArrays.emplace_back();
+        if constexpr (std::ranges::sized_range<const Range&>)
+            bytes.reserve(static_cast<std::size_t>(std::ranges::size(range)) * sizeof(Element));
+        std::size_t count = 0;
+        for (const Element element : range) {
+            const auto* raw = reinterpret_cast<const std::byte*>(&element);
+            bytes.insert(bytes.end(), raw, raw + sizeof(Element));
+            ++count;
+        }
+        encodeNumericElements<Element>(bytes.data(), count, frame);
+    }
+
+    /// Encodes a range of the standard library: a typed array when its elements are numbers, a list otherwise.
+    template <typename Range, typename WebSocketFrame>
+    void encodeRange(const Range& range, WebSocketFrame& frame) {
+        using Element = bridge_range_element_t<Range>;
+        static_assert(!std::is_same_v<Element, std::remove_cv_t<Range>>, "WebFront cannot encode a range whose elements are of its own type");
+        static_assert(!is_character_v<Element>, "WebFront does not encode a range of characters: use std::string, or std::uint8_t for bytes");
+        if constexpr (is_numeric_array_element_v<Element>) {
+            if constexpr (std::ranges::contiguous_range<const Range&> && std::ranges::sized_range<const Range&>)
+                encodeNumericElements<Element>(reinterpret_cast<const std::byte*>(std::ranges::data(range)),
+                                               static_cast<std::size_t>(std::ranges::size(range)),
+                                               frame);
+            else
+                encodeCopiedNumbers(range, frame);
+        } else {
+            static_assert(wire_depth_v<Element> <= maxListTupleDepth, "WebFront list elements nest tuples and lists at most 32 deep");
+            const auto count = static_cast<std::size_t>(std::ranges::distance(range));
+            if (count > std::numeric_limits<std::uint32_t>::max())
+                throw std::length_error("WebFront lists cannot exceed 4294967295 elements");
+            encodeTypeHeader(msg::CodedType::list, static_cast<std::uint32_t>(count), frame);
+            // The frame borrows what it encodes: an element must be an object of the range, or a pair or tuple of references
+            // to such objects (a std::flat_map). Only a boolean, which is copied, may be computed (a std::vector<bool>).
+            using Reference = std::ranges::range_reference_t<const Range&>;
+            static_assert(lends_elements_v<Reference> || std::is_same_v<Element, bool>,
+                          "WebFront cannot encode a range that computes its elements: the frame borrows them; store them in a container first");
+            for (auto&& item : range) {
+                if constexpr (lends_elements_v<Reference>)
+                    encodeParameter(item, frame);
+                else
+                    encodeBool(static_cast<bool>(item), frame);
+            }
+        }
+    }
+
+    /// Encodes a std::stack or a std::queue as its container, and a std::priority_queue in the order it would be popped.
+    template <typename Adaptor, typename WebSocketFrame>
+    void encodeAdaptor(const Adaptor& adaptor, WebSocketFrame& frame) {
+        const auto& container = adaptor_access<Adaptor>::container(adaptor);
+        if constexpr (priority_adaptor<Adaptor>) {
+            using Element = typename Adaptor::value_type;
+            std::vector<const Element*> order;
+            order.reserve(container.size());
+            for (const auto& element : container)
+                order.push_back(&element);
+            const auto& compare = adaptor_access<Adaptor>::compare(adaptor);
+            std::ranges::stable_sort(order, [&](const Element* left, const Element* right) {
+                return compare(*right, *left);
+            });
+            encodeRange(order | std::views::transform([](const Element* element) -> const Element& {
+                            return *element;
+                        }),
+                        frame);
+        } else
+            encodeParameter(container, frame);
+    }
+
+    /// Encodes a std::mdspan as the tuple of its elements (a typed array, in row-major order) and of its extents (a Uint32Array).
+    template <typename View, typename WebSocketFrame>
+    void encodeMdspan(const View& view, WebSocketFrame& frame) {
+        using Element = std::remove_cv_t<typename View::element_type>;
+        static_assert(is_numeric_array_element_v<Element>, "WebFront encodes a std::mdspan of numbers only");
+        const std::size_t rank = View::rank();
+        auto&             raw  = copiedArrays.emplace_back(rank * sizeof(std::uint32_t));
+        std::size_t       size = 1;
+        for (std::size_t dimension = rank; dimension-- > 0;) {
+            const auto extent = static_cast<std::size_t>(view.extent(dimension));
+            if (!view.is_exhaustive() || static_cast<std::size_t>(view.stride(dimension)) != size)
+                throw std::invalid_argument("WebFront encodes a std::mdspan whose elements are contiguous in row-major order only");
+            if (extent > std::numeric_limits<std::uint32_t>::max())
+                throw std::length_error("WebFront arrays cannot exceed 4294967295 elements");
+            const auto narrow = static_cast<std::uint32_t>(extent);
+            std::memcpy(raw.data() + dimension * sizeof(narrow), &narrow, sizeof(narrow));
+            size *= extent;
+        }
+        encodeTypeHeader(msg::CodedType::tuple, std::uint8_t{2}, frame);
+        encodeNumericElements<Element>(reinterpret_cast<const std::byte*>(std::to_address(view.data_handle())), size, frame);
+        encodeNumericElements<std::uint32_t>(raw.data(), rank, frame);
     }
 
 public:
@@ -533,6 +749,7 @@ public:
         head.parametersDataSize = 0;
         encodeBufferIndex       = 0;
         packedBitsets.clear();
+        copiedArrays.clear();
     }
     void setParametersCount(uint8_t parametersCount) {
         head.parametersCount = parametersCount;
@@ -566,19 +783,6 @@ public:
         return {functionName, data};
     }
 
-    /// Encodes a list: the list code, its 32-bit element count, then each element with its own code.
-    /// Each element is one parameter on the wire, not one more of the message.
-    template <typename List, typename WebSocketFrame>
-    void encodeList(const List& list, WebSocketFrame& frame) {
-        static_assert(!contains_list_v<typename List::value_type>, "WebFront lists cannot contain lists");
-        static_assert(tuple_depth_v<typename List::value_type> <= maxListTupleDepth, "WebFront list elements nest tuples at most 32 deep");
-        if (list.size() > std::numeric_limits<std::uint32_t>::max())
-            throw std::length_error("WebFront lists cannot exceed 4294967295 elements");
-        encodeTypeHeader(msg::CodedType::list, static_cast<std::uint32_t>(list.size()), frame);
-        for (const auto& element : list)
-            encodeParameter(element, frame);
-    }
-
     /// Encodes one parameter of any supported type; a tuple or a list counts as a single parameter.
     template <typename T, typename WebSocketFrame>
     void encodeParameter(T&& t, WebSocketFrame& frame) {
@@ -588,7 +792,8 @@ public:
         // parameter: its elements, encoded recursively, must not inflate the top-level count.
         const auto parametersCountBefore = getParametersCount();
 
-        if constexpr (is_tuple_v<ParamType>) {
+        if constexpr (is_tuple_v<ParamType> || is_pair_v<ParamType>) {
+            static_assert(tuple_size_v<ParamType> <= 255, "WebFront tuples cannot exceed 255 elements");
             uint8_t nbParams = static_cast<uint8_t>(tuple_size<ParamType>::value);
             encodeTypeHeader(msg::CodedType::tuple, nbParams, frame);
             std::apply(
@@ -596,9 +801,33 @@ public:
                     ((encodeParameter(tupleArgs, frame)), ...);
                 },
                 t);
-        } else if constexpr (is_list_v<ParamType>)
-            encodeList(t, frame);
-        else if constexpr (is_same_v<ParamType, bool>)
+        } else if constexpr (is_optional_v<ParamType>) {
+            if (t.has_value())
+                encodeParameter(*t, frame);
+            else
+                encodeUndefined(frame);
+        } else if constexpr (is_same_v<ParamType, monostate>)
+            encodeUndefined(frame);
+        else if constexpr (is_variant_v<ParamType>) {
+            // The index of the alternative, then its value: a discriminated union for the page.
+            encodeTypeHeader(msg::CodedType::tuple, uint8_t{2}, frame);
+            encodeNumber(static_cast<double>(t.index()), frame);
+            std::visit(
+                [&](const auto& alternative) {
+                    encodeParameter(alternative, frame);
+                },
+                t);
+        } else if constexpr (is_expected_v<ParamType>) {
+            // Whether it holds a value, then the value or the error.
+            encodeTypeHeader(msg::CodedType::tuple, uint8_t{2}, frame);
+            encodeBool(t.has_value(), frame);
+            if (!t.has_value())
+                encodeParameter(t.error(), frame);
+            else if constexpr (is_void_v<typename ParamType::value_type>)
+                encodeUndefined(frame);
+            else
+                encodeParameter(*t, frame);
+        } else if constexpr (is_same_v<ParamType, bool>)
             encodeBool(t, frame);
         else if constexpr (is_arithmetic_v<ParamType>)
             encodeNumber(static_cast<double>(t), frame);
@@ -606,14 +835,12 @@ public:
             encodeBitset(t, frame);
         else if constexpr (is_numeric_array_v<ParamType>)
             encodeNumericArray(t, frame);
-        else if constexpr (is_array_v<ParamType>) {
-            using ElementType = remove_all_extents_t<ParamType>;
-            static_assert(is_same_v<ElementType, char>, "Arrays are not supported by JSFunction");
+        else if constexpr (is_array_v<ParamType> && is_same_v<remove_all_extents_t<ParamType>, char>) {
             if constexpr (is_bounded_array_v<ParamType>)
                 encodeString(t, extent_v<ParamType> - 1, frame);
             else
                 encodeString(t, char_traits<char>::length(t), frame);
-        } else if constexpr (is_same_v<ParamType, const char*>)
+        } else if constexpr (is_same_v<ParamType, const char*> || is_same_v<ParamType, char*>)
             encodeString(t, char_traits<char>::length(t), frame);
         else if constexpr (is_same_v<ParamType, string> or is_same_v<ParamType, string_view>)
             encodeString(t.data(), t.size(), frame);
@@ -621,6 +848,14 @@ public:
             static_assert(!is_pointer_v<ParamType>, "Pointers cannot be used by JSFunction");
         else if constexpr (is_base_of_v<std::exception, ParamType>)
             encodeException(t, frame);
+        else if constexpr (container_adaptor<ParamType>)
+            encodeAdaptor(t, frame);
+        else if constexpr (mdspan_like<ParamType>)
+            encodeMdspan(t, frame);
+        else if constexpr (bridge_range<ParamType>)
+            encodeRange(t, frame);
+        else
+            static_assert(!sizeof(ParamType), "This type does not cross the WebFront bridge: see the supported types in docs/BRIDGE_TYPES.md");
         setParametersCount(static_cast<uint8_t>(parametersCountBefore + 1));
     }
 
@@ -630,6 +865,29 @@ public:
         if (data.empty())
             throw std::runtime_error("Not enough data for msg::FunctionCall::decodeParameter");
         const auto type = static_cast<CodedType>(data[0]);
+        if constexpr (is_optional_v<T>) {
+            if (type == CodedType::undefined) {
+                param.reset();
+                data = data.subspan(1);
+                return;
+            }
+            typename T::value_type value{};
+            decodeParameter(value, data);
+            param = std::move(value);
+            return;
+        } else if constexpr (std::is_same_v<T, std::monostate>) {
+            if (type != CodedType::undefined)
+                throw std::runtime_error("Wrong parameter type: no value expected");
+            data = data.subspan(1);
+            return;
+        } else if constexpr (is_variant_v<T>)
+            return decodeVariant(param, data);
+        else if constexpr (is_expected_v<T>)
+            return decodeExpected(param, data);
+        else if constexpr (container_adaptor<T>)
+            return decodeAdaptor(param, data);
+        if (type == CodedType::undefined)
+            throw std::runtime_error("Wrong parameter type: a value is expected and none was given");
         if (type == CodedType::booleanTrue || type == CodedType::booleanFalse)
             return decodeBoolean(param, data);
         if (type == CodedType::smallString)
@@ -772,7 +1030,19 @@ private:
             decodeBitset(param, data);
         else if constexpr (is_numeric_array_v<T> && (is_vector_v<T> || is_std_array_v<T>))
             decodeNumericArray(param, data);
-        else
+        else if constexpr (decodable_container<T>) {
+            // The numbers of a std::deque, a std::list, a std::set...: read as a typed array, then given one by one.
+            using Element = container_element_t<T>;
+            if constexpr (is_numeric_array_element_v<Element>) {
+                std::vector<Element> numbers;
+                decodeNumericArray(numbers, data);
+                ContainerFiller<T> filler{numbers.size()};
+                for (auto& number : numbers)
+                    filler.add(std::move(number));
+                param = std::move(filler).take();
+            } else
+                throw std::runtime_error("Wrong parameter type: a typed array was given for a container that does not hold numbers");
+        } else
             throw std::runtime_error("Wrong parameter type: owning numeric array expected");
     }
 
@@ -795,12 +1065,52 @@ private:
         }
     }
 
-    /// Walks the value at the start of `data` without decoding it: appends its shape to `shape` and returns the bytes it takes.
-    /// Two list elements must have the same shape: the same kind of value (any string header is a string, the short and the
-    /// regular Uint8Array are one array type) and, for a tuple, the same shapes of fields.
+    /// The shape of a wire value: two elements of a list must have shapes that agree. Any string header is a string, the
+    /// short and the regular Uint8Array are one array type, a tuple has the shapes of its fields and a list the shape its
+    /// elements share. The absence of a value (an empty std::optional) agrees with any shape, as an empty list does with any list.
+    struct WireShape {
+        char                   kind = 'u';  // u: no value, b, n, s, a: typed array, (: tuple, [: list
+        CodedType              array{};
+        std::vector<WireShape> fields{};    // of a tuple; of a list, the shape of its elements once one is known
+    };
+
+    /// Makes `into` the shape both agree on; false when they do not.
+    static bool unifyShapes(WireShape& into, const WireShape& other) {
+        if (other.kind == 'u')
+            return true;
+        if (into.kind == 'u') {
+            into = other;
+            return true;
+        }
+        if (into.kind != other.kind)
+            return false;
+        if (into.kind == 'a')
+            return into.array == other.array;
+        if (into.kind == '(') {
+            if (into.fields.size() != other.fields.size())
+                return false;
+            for (std::size_t field = 0; field < into.fields.size(); ++field)
+                if (!unifyShapes(into.fields[field], other.fields[field]))
+                    return false;
+            return true;
+        }
+        if (into.kind == '[') {
+            if (other.fields.empty())
+                return true;
+            if (into.fields.empty()) {
+                into.fields = other.fields;
+                return true;
+            }
+            return unifyShapes(into.fields.front(), other.fields.front());
+        }
+        return true;
+    }
+
     static constexpr std::size_t maxShapeDepth = maxListTupleDepth;
 
-    static std::size_t appendWireShape(std::span<const std::byte> data, std::string& shape, std::size_t depth = 0) {
+    /// Walks the value at the start of `data` without decoding it: gives its shape and returns the bytes it takes. The
+    /// elements of a list met on the way must agree, and tuples and lists nest at most maxShapeDepth deep.
+    static std::size_t readWireShape(std::span<const std::byte> data, WireShape& shape, std::size_t depth = 0) {
         if (data.empty())
             throw std::runtime_error("Truncated list element");
         const auto type = static_cast<CodedType>(data[0]);
@@ -809,20 +1119,24 @@ private:
                 throw std::runtime_error("Truncated list element");
         };
         std::uint32_t size{};
+        if (type == CodedType::undefined) {
+            shape.kind = 'u';
+            return 1;
+        }
         if (type == CodedType::booleanTrue || type == CodedType::booleanFalse) {
-            shape += 'b';
+            shape.kind = 'b';
             return 1;
         }
         if (type == CodedType::number) {
             need(9);
-            shape += 'n';
+            shape.kind = 'n';
             return 9;
         }
         if (type == CodedType::smallString) {
             need(2);
             const auto total = 2 + static_cast<std::size_t>(data[1]);
             need(total);
-            shape += 's';
+            shape.kind = 's';
             return total;
         }
         if (type == CodedType::string || type == CodedType::longString) {
@@ -834,10 +1148,9 @@ private:
                 size = shortSize;
             } else
                 std::memcpy(&size, data.data() + 1, sizeof(size));
-            need(header);
             if (data.size() - header < size)
                 throw std::runtime_error("Truncated list element");
-            shape += 's';
+            shape.kind = 's';
             return header + size;
         }
         if (isNumericArrayCode(type)) {
@@ -851,56 +1164,112 @@ private:
             const auto bytes = static_cast<std::size_t>(size) * numericArrayElementSize(type);
             if (data.size() - header < bytes)
                 throw std::runtime_error("Truncated list element");
-            shape += 'a';
-            shape += std::to_string(static_cast<int>(compact ? CodedType::arrayU8 : type));
+            shape.kind  = 'a';
+            shape.array = compact ? CodedType::arrayU8 : type;
             return header + bytes;
         }
         if (type == CodedType::tuple) {
             if (depth >= maxShapeDepth)
-                throw std::runtime_error("List element tuples are nested too deeply");
+                throw std::runtime_error("List element tuples and lists are nested too deeply");
             need(2);
             std::size_t used = 2;
-            shape           += '(';
-            for (std::size_t field = 0; field < static_cast<std::size_t>(data[1]); ++field) {
-                if (field != 0)
-                    shape += ',';
-                used += appendWireShape(data.subspan(used), shape, depth + 1);
-            }
-            shape += ')';
+            shape.kind       = '(';
+            shape.fields.resize(static_cast<std::size_t>(data[1]));
+            for (auto& field : shape.fields)
+                used += readWireShape(data.subspan(used), field, depth + 1);
             return used;
         }
-        throw std::runtime_error("A list element cannot be a list, an exception or of an unknown type");
+        if (type == CodedType::list) {
+            if (depth >= maxShapeDepth)
+                throw std::runtime_error("List element tuples and lists are nested too deeply");
+            need(5);
+            std::memcpy(&size, data.data() + 1, sizeof(size));
+            if (size > data.size() - 5)
+                throw std::runtime_error("List length exceeds the message");
+            std::size_t used = 5;
+            shape.kind       = '[';
+            WireShape common;
+            for (std::uint32_t index = 0; index < size; ++index) {
+                WireShape element;
+                used += readWireShape(data.subspan(used), element, depth + 1);
+                if (!unifyShapes(common, element))
+                    throw std::runtime_error("List elements are not of one type");
+            }
+            if (size != 0)
+                shape.fields.push_back(std::move(common));
+            return used;
+        }
+        throw std::runtime_error("A list element cannot be an exception or of an unknown type");
     }
 
-    /// The elements of a list, decoded into the vector T. A list holds at least one byte per element and neither a list nor
-    /// an exception: a count the message cannot hold, or such an element, is refused before it is decoded.
+    /// Fills a container with the elements decoded for it, whatever its way of taking one, and refuses the second
+    /// occurrence of a key in a container that holds each key once.
+    template <typename T>
+    class ContainerFiller {
+        using Element                 = container_element_t<T>;
+        static constexpr bool appends = requires(T& container, Element element) { container.push_back(std::move(element)); };
+        static constexpr bool chains  = !appends
+                                        && requires(T& container, Element element) { container.insert_after(container.before_begin(), std::move(element)); };
+        T                     result{};
+        std::size_t           index = 0;
+        // The last element of a std::forward_list, which only inserts after a position.
+        std::conditional_t<chains, typename T::iterator, std::monostate> tail{};
+
+    public:
+        explicit ContainerFiller(std::size_t count) {
+            if constexpr (is_std_array_v<T>) {
+                if (count != result.size())
+                    throw std::runtime_error("Fixed-size array length does not match the number of elements received");
+            } else if constexpr (requires { result.reserve(count); })
+                result.reserve(std::min<std::size_t>(count, 1024));
+            if constexpr (chains)
+                tail = result.before_begin();
+        }
+        void add(Element&& element) {
+            if constexpr (is_std_array_v<T>)
+                result[index] = std::move(element);
+            else if constexpr (appends)
+                result.push_back(std::move(element));
+            else if constexpr (chains)
+                tail = result.insert_after(tail, std::move(element));
+            else {
+                auto inserted = result.insert(std::move(element));
+                if constexpr (requires { inserted.second; })
+                    if (!inserted.second)
+                        throw std::runtime_error("A key occurs twice in the elements of a set or a map");
+            }
+            ++index;
+        }
+        [[nodiscard]] T take() && {
+            return std::move(result);
+        }
+    };
+
+    /// The elements of a list, decoded into the container T. A list holds at least one byte per element and no
+    /// exception: a count the message cannot hold, or such an element, is refused before it is decoded.
     template <typename T>
     static void decodeListElements(T& param, std::size_t count, std::span<const std::byte>& data) {
-        using Element = typename T::value_type;
-        static_assert(!contains_list_v<Element>, "WebFront lists cannot contain lists");
-        T result;
-        result.reserve(std::min<std::size_t>(count, 1024));
+        using Element = container_element_t<T>;
+        ContainerFiller<T> filler{count};
         // Decoding into the destination type is not enough to prove the elements alike (a number decodes as a bool): their
-        // shapes on the wire must be those of the first element.
-        std::string firstShape, shape;
+        // shapes on the wire must agree.
+        WireShape common;
         for (std::size_t index = 0; index < count; ++index) {
-            shape.clear();
-            appendWireShape(data, shape);
-            if (index == 0)
-                firstShape = shape;
-            else if (shape != firstShape)
+            WireShape shape;
+            readWireShape(data, shape);
+            if (!unifyShapes(common, shape))
                 throw std::runtime_error("List elements are not of one type");
             Element element{};
             decodeParameter(element, data);
-            result.push_back(std::move(element));
+            filler.add(std::move(element));
         }
-        param = std::move(result);
+        param = std::move(filler).take();
     }
 
-    /// Decodes a list into a std::vector; a count larger than the bytes that follow is refused before any allocation.
+    /// Decodes a list into a container; a count larger than the bytes that follow is refused before any allocation.
     template <typename T>
     static void decodeList(T& param, std::span<const std::byte>& data) {
-        if constexpr (is_list_v<T>) {
+        if constexpr (decodable_container<T>) {
             if (data.size() < 5u)
                 throw std::runtime_error("Truncated list header");
             std::uint32_t count;
@@ -910,13 +1279,13 @@ private:
                 throw std::runtime_error("List length exceeds the message");
             decodeListElements(param, count, data);
         } else
-            throw std::runtime_error("Wrong parameter type: std::vector of strings, tuples or arrays expected");
+            throw std::runtime_error("Wrong parameter type: a list was given for a destination that is not a container");
     }
 
-    /// Decodes a tuple into a std::tuple, or into a std::vector when a JavaScript array was sent as a tuple.
+    /// Decodes a tuple into a std::tuple or a std::pair, or into a container when a JavaScript array was sent as a tuple.
     template <typename T>
     static void decodeTuple(T& param, std::span<const std::byte>& data) {
-        if constexpr (is_tuple_v<T>) {
+        if constexpr (is_tuple_v<T> || is_pair_v<T>) {
             if (data.size() < 2u)
                 throw std::runtime_error("Truncated tuple header");
             const auto tupleSize = static_cast<size_t>(data[1]);
@@ -929,15 +1298,80 @@ private:
                     ((decodeParameter(tupleArgs, data)), ...);
                 },
                 param);
-        } else if constexpr (is_list_v<T>) {
+        } else if constexpr (decodable_container<T>) {
             // A JavaScript array that is not marked as a list arrives as a tuple of at most 255 elements.
             if (data.size() < 2u)
                 throw std::runtime_error("Truncated tuple header");
             const auto count = static_cast<size_t>(data[1]);
             data             = data.subspan(2);
+            if (count > data.size())
+                throw std::runtime_error("Tuple length exceeds the message");
             decodeListElements(param, count, data);
         } else
             throw std::runtime_error("Wrong parameter type : std::tuple expected");
+    }
+
+    /// Reads the header of the two-field tuple that carries a std::variant or a std::expected.
+    static void readPairHeader(std::span<const std::byte>& data, const char* what) {
+        if (data.size() < 2u || static_cast<CodedType>(data[0]) != CodedType::tuple || static_cast<std::size_t>(data[1]) != 2)
+            throw std::runtime_error(std::string("Wrong parameter type: a tuple of two values is expected for a ") + what);
+        data = data.subspan(2);
+    }
+
+    /// Decodes a std::variant from the index of its alternative and the value of that alternative.
+    template <typename... Alternative>
+    static void decodeVariant(std::variant<Alternative...>& param, std::span<const std::byte>& data) {
+        readPairHeader(data, "std::variant");
+        // The index is a whole number: a fraction is refused, never truncated into another alternative.
+        double position{};
+        decodeParameter(position, data);
+        if (!(position >= 0) || position >= static_cast<double>(sizeof...(Alternative)) || std::trunc(position) != position)
+            throw std::runtime_error("The index of a std::variant alternative is out of range");
+        const auto index = static_cast<std::size_t>(position);
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            static_cast<void>(((I == index ? (decodeAlternative<I>(param, data), true) : false) || ...));
+        }(std::index_sequence_for<Alternative...>{});
+    }
+
+    template <std::size_t I, typename Variant>
+    static void decodeAlternative(Variant& param, std::span<const std::byte>& data) {
+        std::variant_alternative_t<I, Variant> value{};
+        decodeParameter(value, data);
+        param.template emplace<I>(std::move(value));
+    }
+
+    /// Decodes a std::expected from whether it holds a value, then the value or the error.
+    template <typename Value, typename Error>
+    static void decodeExpected(std::expected<Value, Error>& param, std::span<const std::byte>& data) {
+        readPairHeader(data, "std::expected");
+        bool hasValue{};
+        if (data.empty() || (static_cast<CodedType>(data[0]) != CodedType::booleanTrue && static_cast<CodedType>(data[0]) != CodedType::booleanFalse))
+            throw std::runtime_error("Wrong parameter type: a std::expected starts with a boolean");
+        decodeParameter(hasValue, data);
+        if (!hasValue) {
+            Error error{};
+            decodeParameter(error, data);
+            param = std::unexpected<Error>(std::move(error));
+        } else if constexpr (std::is_void_v<Value>) {
+            std::monostate nothing;
+            decodeParameter(nothing, data);
+            param.emplace();
+        } else {
+            Value value{};
+            decodeParameter(value, data);
+            param = std::move(value);
+        }
+    }
+
+    /// Decodes a std::stack, a std::queue or a std::priority_queue from the elements of its container.
+    template <typename Adaptor>
+    static void decodeAdaptor(Adaptor& param, std::span<const std::byte>& data) {
+        typename Adaptor::container_type container{};
+        decodeParameter(container, data);
+        if constexpr (priority_adaptor<Adaptor>)
+            param = Adaptor(typename Adaptor::value_compare{}, std::move(container));
+        else
+            param = Adaptor(std::move(container));
     }
 
     /// Wire layout of a typed array: a smallArrayU8 carries a 1-byte count, every other code a 4-byte one.
@@ -952,7 +1386,7 @@ private:
         using Element         = std::remove_cv_t<numeric_array_element_t<Array>>;
         const auto type       = static_cast<CodedType>(data.front());
         const bool smallUint8 = type == CodedType::smallArrayU8;
-        const bool matches    = smallUint8 ? std::is_same_v<Element, std::uint8_t> : type == numericArrayCode<Element>();
+        const bool matches    = smallUint8 ? numericArrayCode<Element>() == CodedType::arrayU8 : type == numericArrayCode<Element>();
         if (!matches)
             throw std::runtime_error("Typed array element type does not match its wire type");
 

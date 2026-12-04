@@ -385,9 +385,9 @@ static_assert(msg::is_list_v<vector<string>>);
 static_assert(msg::is_list_v<vector<tuple<string, int, bool>>>);
 static_assert(msg::is_list_v<vector<vector<uint8_t>>>);
 static_assert(!msg::is_list_v<vector<int>>, "a vector of numbers is a typed array");
-static_assert(!msg::is_list_v<vector<vector<string>>>, "lists do not nest");
-static_assert(!msg::is_list_v<vector<bool>>);
-static_assert(msg::contains_list_v<tuple<int, vector<string>>>);
+static_assert(msg::is_list_v<vector<vector<string>>>, "lists nest");
+static_assert(msg::is_list_v<vector<bool>>, "booleans are not typed array elements");
+static_assert(msg::wire_depth_v<tuple<int, vector<string>>> == 2);
 
 }  // namespace
 
@@ -473,7 +473,7 @@ const Scenario listsStrings{
                         listBytes(2, {encodedParameter(tuple<string, int>{"a", 1}), encodedParameter(tuple<string>{"b"})})));
                 });
             });
-            then("a list or an exception inside a list is refused", [&] {
+            then("a list where a string is expected, or an exception inside a list, is refused", [&] {
                 requireThrows<runtime_error>([&] {
                     decodedParameter<vector<string>>(listBytes(1, {listBytes(0, {})}));
                 });
@@ -505,7 +505,7 @@ const Scenario listsStrings{
                     decodedParameter<string>(listBytes(0, {}));
                 });
                 requireThrows<runtime_error>([&] {
-                    decodedParameter<vector<int>>(listBytes(0, {}));
+                    decodedParameter<int>(listBytes(0, {}));
                 });
                 requireThrows<runtime_error>([&] {
                     decodedParameter<vector<string>>(encodedParameter(vector<uint8_t>{1}));

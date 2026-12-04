@@ -13,6 +13,7 @@
 | 2.4 | 2026-10-18 | Acceptée | Ambroise Leclerc | API de senders différée et annulation locale, en complément des futures. | [0657923](https://github.com/ambroise-leclerc/WebFront/commit/0657923697ef697019f2a898754740971e79a79f) |
 | 2.5 | 2026-11-05 | Acceptée | Ambroise Leclerc | Erreurs typées : un rejet porte un code (`BridgeError`, `Error.code`) en plus de son message (#458, ADR-020). | [a51449b](https://github.com/ambroise-leclerc/WebFront/commit/a51449b7bf7796c2e23bddacf11af5ce891335a0) |
 | 2.6 | 2026-11-05 | Acceptée | Ambroise Leclerc | Réponse différée : un callback `cppFunction` peut renvoyer un sender ou un `ResultTask<R>` (#459, ADR-020). | [c817501](https://github.com/ambroise-leclerc/WebFront/commit/c81750191ff0d1e1e1e8f4b42ee5ef49d0d69d64) |
+| 2.7 | 2026-12-04 | Proposée | Ambroise Leclerc | Les arguments et résultats des appels s'étendent aux conteneurs de la bibliothèque standard, à `std::optional`, `std::variant` et `std::expected` (ADR-003 1.20, #757) ; les signatures TypeScript du registre les décrivent. | Branche `757-std-containers` |
 
 ## État et chronologie
 

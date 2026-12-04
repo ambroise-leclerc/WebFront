@@ -73,33 +73,45 @@ struct typescript_tuple<std::pair<A, B>> : typescript_tuple<std::tuple<A, B>> { 
 template <typename Element>
 [[nodiscard]] constexpr std::string_view typedArrayName() noexcept {
     using E = std::remove_cv_t<Element>;
-    if constexpr (std::is_same_v<E, std::uint8_t>)
-        return "Uint8Array";
-    else if constexpr (std::is_same_v<E, std::int8_t>)
-        return "Int8Array";
-    else if constexpr (std::is_same_v<E, std::uint16_t>)
-        return "Uint16Array";
-    else if constexpr (std::is_same_v<E, std::int16_t>)
-        return "Int16Array";
-    else if constexpr (std::is_same_v<E, std::uint32_t>)
-        return "Uint32Array";
-    else if constexpr (std::is_same_v<E, std::int32_t>)
-        return "Int32Array";
-    else if constexpr (std::is_same_v<E, std::uint64_t>)
-        return "BigUint64Array";
-    else if constexpr (std::is_same_v<E, std::int64_t>)
-        return "BigInt64Array";
-    else if constexpr (std::is_same_v<E, float>)
+    if constexpr (std::is_same_v<E, float>)
         return "Float32Array";
-    else
+    else if constexpr (std::is_same_v<E, double>)
         return "Float64Array";
+    else if constexpr (sizeof(E) == 1)
+        return std::is_signed_v<E> ? "Int8Array" : "Uint8Array";
+    else if constexpr (sizeof(E) == 2)
+        return std::is_signed_v<E> ? "Int16Array" : "Uint16Array";
+    else if constexpr (sizeof(E) == 4)
+        return std::is_signed_v<E> ? "Int32Array" : "Uint32Array";
+    else
+        return std::is_signed_v<E> ? "BigInt64Array" : "BigUint64Array";
 }
+
+/// The members of a union, in parentheses when it is the element of an array.
+[[nodiscard]] inline std::string parenthesized(std::string type) {
+    return type.find('|') == std::string::npos ? type : '(' + std::move(type) + ')';
+}
+
+template <typename T>
+struct typescript_variant : std::false_type { };
+template <typename... T>
+struct typescript_variant<std::variant<T...>> : std::true_type {
+    /// A discriminated union: `[0, A] | [1, B]`, the index of the alternative first.
+    static std::string write() {
+        std::string text;
+        std::size_t index = 0;
+        static_cast<void>(((text += (index == 0 ? "" : " | ") + ("[" + std::to_string(index) + ", " + typescriptName<T>() + "]"), ++index), ...));
+        return text;
+    }
+};
 
 template <typename T>
 [[nodiscard]] std::string typescriptName() {
     using U = std::remove_cvref_t<T>;
     if constexpr (std::is_void_v<U>)
         return "void";
+    else if constexpr (std::is_same_v<U, std::monostate>)
+        return "null";
     else if constexpr (std::is_same_v<U, bool>)
         return "boolean";
     else if constexpr (std::is_arithmetic_v<U>)
@@ -108,21 +120,38 @@ template <typename T>
         return "string";
     else if constexpr (msg::is_bitset_v<U>)
         return "Uint8Array";
-    else if constexpr (msg::is_numeric_array_v<U>)
-        return std::string{typedArrayName<msg::numeric_array_element_t<U>>()};
+    else if constexpr (msg::is_optional_v<U>)
+        return typescriptName<typename U::value_type>() + " | null";
+    else if constexpr (typescript_variant<U>::value)
+        return typescript_variant<U>::write();
+    else if constexpr (msg::is_expected_v<U>)
+        return "[true, " + (std::is_void_v<typename U::value_type> ? std::string{"null"} : typescriptName<typename U::value_type>()) + "] | [false, "
+               + typescriptName<typename U::error_type>() + "]";
     else if constexpr (typescript_tuple<U>::value)
         return typescript_tuple<U>::write();
-    else if constexpr (msg::is_vector_v<U>)
-        return typescriptName<typename U::value_type>() + "[]";
-    else
+    else if constexpr (msg::container_adaptor<U>)
+        return typescriptName<typename U::container_type>();
+    else if constexpr (msg::mdspan_like<U>)
+        return "[" + std::string{typedArrayName<typename U::element_type>()} + ", Uint32Array]";
+    else if constexpr (msg::bridge_range<U>) {
+        using Element = msg::bridge_range_element_t<U>;
+        if constexpr (msg::is_numeric_array_element_v<Element>)
+            return std::string{typedArrayName<Element>()};
+        else if constexpr (msg::is_pair_v<Element>)
+            // The entries of a map: the key is not constant for the page.
+            return "[" + typescriptName<typename Element::first_type>() + ", " + typescriptName<typename Element::second_type>() + "][]";
+        else
+            return parenthesized(typescriptName<Element>()) + "[]";
+    } else
         return "unknown";
 }
 }  // namespace detail
 
 /**
  * The TypeScript type that JavaScript gives or receives for the C++ type T on the bridge: `boolean`, `number`, `string`,
- * the typed array of a vector, array or span of numbers (`Uint8Array` for a `std::bitset`, packed), `[A, B]` for a tuple
- * or a pair, `T[]` for a list, `void`, and `unknown` for a type the bridge does not carry.
+ * the typed array of a container of numbers (`Uint8Array` for a `std::bitset`, packed), `[A, B]` for a tuple or a pair,
+ * `T[]` for a container of anything else (`[K, V][]` for a map), `T | null` for a `std::optional`, `[0, A] | [1, B]` for a
+ * `std::variant`, `[true, T] | [false, E]` for a `std::expected`, `void`, and `unknown` for a type the bridge does not carry.
  */
 template <typename T>
 [[nodiscard]] std::string typescriptType() {

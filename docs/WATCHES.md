@@ -69,13 +69,13 @@ The kind and the value of a node are chosen in this order:
 | Kind | Types | Value | Children |
 | --- | --- | --- | --- |
 | `bool`, `integer`, `real` | `bool`, integers, floating-point numbers | the value | none |
-| `string` | `std::string`, `std::string_view` | the text | none |
+| `string` | `std::string`, `std::string_view`, `std::filesystem::path` | the text | none |
 | `bitset` | `std::bitset<N>` | N binary digits, most significant first | none |
-| `optional` | `std::optional<T>` | `engaged` or `nullopt` | the value, when there is one |
-| `variant` | `std::variant<...>` | `alternative <index>` | the alternative it holds |
+| `optional` | `std::optional<T>`; `std::unique_ptr<T>`, `std::shared_ptr<T>` and `std::reference_wrapper<T>` | `engaged` or `nullopt`; `engaged` or `null` for a pointer, `reference` for a wrapper | the value, when there is one |
+| `variant` | `std::variant<...>`; `std::expected<T, E>` | `alternative <index>`; `value` or `error` for an expected | the alternative it holds; the value or the error |
 | `tuple` | `std::pair`, `std::tuple` | empty | its members |
-| `sequence` | any `std::ranges::sized_range`, a `PagedSource` | empty | its elements, labelled `[index]` or by their key |
-| `map` | associative containers (`key_type` and `mapped_type`) | empty | its mapped values, labelled by their formatted key |
+| `sequence` | any `std::ranges::forward_range` (sequence containers, sets, spans; a `std::forward_list` is counted by walking it), `std::stack`, `std::queue` and `std::priority_queue` (read through their container, never written), a `std::mdspan` (its elements in row-major order, labelled `[i, j]`), a `PagedSource` | empty | its elements, labelled `[index]` or by their key |
+| `map` | associative containers (`key_type` and `mapped_type`): `std::map`, `std::multimap`, their unordered and flat forms | empty | its mapped values, labelled by their formatted key |
 | `described` | a type with a description (below) | the name of the description | one per field; a choice has the kind `enum` |
 | `formatted` | a type `std::format` writes | the formatted text | none |
 | `opaque` | anything else | the type's name and "(not displayable)" | none |
@@ -105,6 +105,16 @@ it bounds what it stores of the output, not what your `std::formatter` allocates
 your source's lock**. Describe a type whose formatting is costly, or page it, rather than rely on its formatter. An
 exception thrown by a formatter becomes the value of its node (`‹exception : message›`, kind `opaque`).
 
+A `std::atomic<T>` has the kind of its `T` and shows the value it holds when it is read. A `std::vector<bool>` shows
+`true` and `false`, read-only. A `std::chrono` duration or time point is `formatted`. Every container of the standard
+library is therefore displayed, and every structure that [crosses the bridge](BRIDGE_TYPES.md) can be watched; only a
+`std::weak_ptr`, a raw pointer and a type of yours without a description or a formatter stay `opaque`.
+
+The elements of a `std::multimap`, of a `std::multiset` and of the unordered containers are known by their position, as
+every element without a key is (see below): entries of one key share a label and differ by their path, and the order of
+an unordered container may change when it grows. A `std::priority_queue` shows its container in the order of its heap,
+its top first.
+
 ## Large containers
 
 With a visitor or a reference, no operation copies the object, and the memory and the message of an operation are
@@ -113,7 +123,7 @@ depends on the container:
 
 - a `std::ranges::random_access_range` reaches a position at once: a page costs its size;
 - another range (`std::list`, `std::map`) is walked from its start to the position: a late page of a very large one is
-  linear, **under your lock**;
+  linear, **under your lock**; a range without a size (`std::forward_list`) is also walked whole to count it, at each read;
 - a `PagedSource` pages itself, at the cost you decide.
 
 ```cpp

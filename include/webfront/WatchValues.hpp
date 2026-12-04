@@ -12,15 +12,19 @@
 #include "BridgeError.hpp"
 #include "components/forms/Description.hpp"
 #include "http/BuffersPolicy.hpp"
+#include "weblink/Messages.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <charconv>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <expected>
+#include <filesystem>
 #include <format>
 #include <functional>
 #include <iterator>
@@ -461,6 +465,32 @@ struct is_tuple<std::tuple<T...>> : std::true_type { };
 template <typename A, typename B>
 struct is_tuple<std::pair<A, B>> : std::true_type { };
 template <typename T>
+struct is_expected : std::false_type { };
+template <typename T, typename E>
+struct is_expected<std::expected<T, E>> : std::true_type { };
+template <typename T>
+struct is_atomic : std::false_type { };
+template <typename T>
+struct is_atomic<std::atomic<T>> : std::true_type { };
+/// What designates one object or none: the smart pointers to one object and std::reference_wrapper.
+template <typename T>
+struct is_pointer_like : std::false_type { };
+template <typename T, typename D>
+    requires(!std::is_array_v<T>)
+struct is_pointer_like<std::unique_ptr<T, D>> : std::true_type { };
+template <typename T>
+    requires(!std::is_array_v<T>)
+struct is_pointer_like<std::shared_ptr<T>> : std::true_type { };
+template <typename T>
+struct is_pointer_like<std::reference_wrapper<T>> : std::true_type { };
+template <typename T>
+struct is_reference_wrapper : std::false_type { };
+template <typename T>
+struct is_reference_wrapper<std::reference_wrapper<T>> : std::true_type { };
+/// A range walked element by element, with or without a known size (a std::forward_list has none).
+template <typename T>
+concept walkable = std::ranges::forward_range<T>;
+template <typename T>
 concept associative = std::ranges::sized_range<T> && requires {
     typename T::key_type;
     typename T::mapped_type;
@@ -480,7 +510,28 @@ concept formattable = std::formattable<T, char>
 namespace detail {
 /// What a type is for the inspectors, in the order of ADR-027 section 4. T keeps its constness: a container that only a
 /// non-constant object can walk is not one when it is constant.
-enum class Shape : std::uint8_t { boolean, integer, real, string, bitset, optional, variant, tuple, map, sequence, paged, described, formatted, opaque };
+enum class Shape : std::uint8_t {
+    boolean,
+    integer,
+    real,
+    string,
+    bitset,
+    optional,
+    variant,
+    tuple,
+    map,
+    sequence,
+    paged,
+    described,
+    formatted,
+    opaque,
+    path,      // a std::filesystem::path, shown as a string
+    pointer,   // a smart pointer or a std::reference_wrapper, shown as an optional
+    expected,  // a std::expected, shown as a variant of its value and its error
+    atomic,    // a std::atomic, shown as the value it holds
+    adaptor,   // a std::stack, std::queue or std::priority_queue, shown as its container
+    grid       // a std::mdspan, shown as the sequence of its elements
+};
 
 template <typename T>
 [[nodiscard]] constexpr Shape shapeOf() noexcept {
@@ -493,17 +544,29 @@ template <typename T>
         return Shape::real;
     else if constexpr (text<U>)
         return Shape::string;
+    else if constexpr (std::is_same_v<U, std::filesystem::path>)
+        return Shape::path;
     else if constexpr (is_bitset<U>::value)
         return Shape::bitset;
     else if constexpr (is_optional<U>::value)
         return Shape::optional;
     else if constexpr (is_variant<U>::value)
         return Shape::variant;
+    else if constexpr (is_expected<U>::value)
+        return Shape::expected;
+    else if constexpr (is_pointer_like<U>::value)
+        return Shape::pointer;
+    else if constexpr (is_atomic<U>::value)
+        return Shape::atomic;
     else if constexpr (is_tuple<U>::value)
         return Shape::tuple;
+    else if constexpr (msg::container_adaptor<U>)
+        return Shape::adaptor;
+    else if constexpr (msg::mdspan_like<U>)
+        return Shape::grid;
     else if constexpr (associative<U> && std::ranges::sized_range<T>)
         return Shape::map;
-    else if constexpr (std::ranges::sized_range<T>)
+    else if constexpr (walkable<T>)
         return Shape::sequence;
     else if constexpr (PagedSource<T>)
         return Shape::paged;
@@ -516,20 +579,27 @@ template <typename T>
 }
 
 [[nodiscard]] constexpr std::string_view kindName(Shape shape) noexcept {
-    constexpr std::array<std::string_view, 14>
-        names{"bool", "integer", "real", "string", "bitset", "optional", "variant", "tuple", "map", "sequence", "sequence", "described", "formatted", "opaque"};
+    constexpr std::array<std::string_view, 20> names{"bool",   "integer",  "real",     "string",    "bitset",    "optional",  "variant",
+                                                     "tuple",  "map",      "sequence", "sequence",  "described", "formatted", "opaque",
+                                                     "string", "optional", "variant",  "formatted", "sequence",  "sequence"};
     return names[static_cast<std::size_t>(shape)];
 }
 }  // namespace detail
 
 /**
- * The kind of a node of type T, in the order of ADR-027 section 4: scalars, strings and bitsets, then optional, variant and
- * tuples, then sized ranges, associative containers and paged sources, then a described type, then a type std::format can
- * write, else `opaque`. The fields of a described type have the kinds of their members, `enum` for a choice.
+ * The kind of a node of type T, in the order of ADR-027 section 4: scalars, strings, paths and bitsets, then optional,
+ * variant, expected, smart pointers (an `optional`) and tuples, then container adaptors and multidimensional views (a
+ * `sequence`), ranges, associative containers and paged sources, then a described type, then a type std::format can
+ * write, else `opaque`. A std::atomic has the kind of the value it holds. The fields of a described type have the kinds of
+ * their members, `enum` for a choice.
  */
 template <typename T>
 [[nodiscard]] constexpr std::string_view kindOf() noexcept {
-    return detail::kindName(detail::shapeOf<std::remove_reference_t<T>>());
+    using U = std::remove_cvref_t<T>;
+    if constexpr (detail::is_atomic<U>::value)
+        return detail::kindName(detail::shapeOf<const typename U::value_type>());
+    else
+        return detail::kindName(detail::shapeOf<std::remove_reference_t<T>>());
 }
 
 // --- Rendering -------------------------------------------------------------------------------------------------
@@ -818,7 +888,7 @@ struct Render {
     static constexpr Shape shape = shapeOf<T>();
 
     static std::string_view kind(const NodeRef&) {
-        return kindName(shape);
+        return kindOf<T>();
     }
 
     /// The node of a child: constant under a constant object, whatever the child's own type gives (a tuple of references,
@@ -851,6 +921,19 @@ struct Render {
                 sink.append(std::string_view{"alternative "});
                 appendNumber(sink, object.index());
             }
+        } else if constexpr (shape == Shape::path) {
+            const auto encoded = object.u8string();
+            sink.append(std::string_view{reinterpret_cast<const char*>(encoded.data()), encoded.size()});
+        } else if constexpr (shape == Shape::pointer) {
+            if constexpr (is_reference_wrapper<U>::value)
+                sink.append(std::string_view{"reference"});
+            else
+                sink.append(object ? std::string_view{"engaged"} : std::string_view{"null"});
+        } else if constexpr (shape == Shape::expected)
+            sink.append(object.has_value() ? std::string_view{"value"} : std::string_view{"error"});
+        else if constexpr (shape == Shape::atomic) {
+            const typename U::value_type held = object.load();
+            opsOf<const typename U::value_type>().value(refOf(held), sink);
         } else if constexpr (shape == Shape::described)
             sink.append(descriptionOf<U>().name);
         else if constexpr (shape == Shape::formatted)
@@ -870,14 +953,55 @@ struct Render {
             return object.valueless_by_exception() ? 0 : 1;
         else if constexpr (shape == Shape::tuple)
             return std::tuple_size_v<U>;
+        else if constexpr (shape == Shape::pointer) {
+            if constexpr (is_reference_wrapper<U>::value)
+                return 1;
+            else
+                return object ? 1 : 0;
+        } else if constexpr (shape == Shape::expected) {
+            if constexpr (std::is_void_v<typename U::value_type>)
+                return object.has_value() ? 0 : 1;
+            else
+                return 1;
+        } else if constexpr (shape == Shape::adaptor)
+            return static_cast<std::size_t>(object.size());
+        else if constexpr (shape == Shape::grid)
+            return static_cast<std::size_t>(object.size());
         else if constexpr (shape == Shape::map || shape == Shape::sequence)
-            return static_cast<std::size_t>(std::ranges::size(object));
+            return rangeSize(object);
         else if constexpr (shape == Shape::paged)
             return static_cast<std::size_t>(object.size());
         else if constexpr (shape == Shape::described)
             return descriptionOf<U>().fields.size();
         else
             return 0;
+    }
+
+    /// The number of elements of a range: known, or counted by walking it (a std::forward_list).
+    template <typename Range>
+    static std::size_t rangeSize(Range& range) {
+        if constexpr (std::ranges::sized_range<Range>)
+            return static_cast<std::size_t>(std::ranges::size(range));
+        else
+            return static_cast<std::size_t>(std::ranges::distance(range));
+    }
+
+    /// The element of a std::mdspan at `position` in row-major order, labelled by its indices.
+    static bool gridElement(T& object, std::size_t position, ChildFn each) {
+        using Index = typename U::index_type;
+        std::array<Index, U::rank()> indices{};
+        std::size_t                  rest = position;
+        for (std::size_t dimension = U::rank(); dimension-- > 0;) {
+            const auto extent  = static_cast<std::size_t>(object.extent(dimension));
+            indices[dimension] = static_cast<Index>(rest % extent);
+            rest              /= extent;
+        }
+        std::string label = "[";
+        for (std::size_t dimension = 0; dimension < indices.size(); ++dimension)
+            label += (dimension == 0 ? "" : ", ") + std::to_string(indices[dimension]);
+        ChildView view = indexedChild(position, child(object[indices]));
+        view.label     = label + ']';
+        return each(view);
     }
 
     template <std::size_t... I>
@@ -945,19 +1069,52 @@ struct Render {
         } else if constexpr (shape == Shape::variant) {
             if (first == 0)
                 visitAlternative(object, each, std::make_index_sequence<std::variant_size_v<U>>{});
+        } else if constexpr (shape == Shape::pointer) {
+            if (first == 0 && size(node) == 1) {
+                ChildView target = indexedChild(0, Render::child(unwrap(object)));
+                target.label     = "value";
+                static_cast<void>(each(target));
+            }
+        } else if constexpr (shape == Shape::expected) {
+            if (first != 0)
+                return;
+            if (!object.has_value()) {
+                ChildView error = indexedChild(0, Render::child(object.error()));
+                error.rank      = 1;
+                error.label     = "error";
+                static_cast<void>(each(error));
+            } else if constexpr (!std::is_void_v<typename U::value_type>) {
+                ChildView held = indexedChild(0, Render::child(*object));
+                held.label     = "value";
+                static_cast<void>(each(held));
+            }
+        } else if constexpr (shape == Shape::adaptor) {
+            // Read through its container, which an adaptor gives to derived classes only: its elements are never written.
+            const auto& container = msg::adaptor_access<U>::container(object);
+            opsOf<const typename U::container_type>().visit(refOf(container), first, count, each);
+        } else if constexpr (shape == Shape::grid) {
+            const auto total = static_cast<std::size_t>(object.size());
+            for (std::size_t position = first; position < total && position - first < count; ++position)
+                if (!gridElement(object, position, each))
+                    return;
         } else if constexpr (shape == Shape::tuple)
             visitTuple(object, first, count, each, std::make_index_sequence<std::tuple_size_v<U>>{});
         else if constexpr (shape == Shape::map || shape == Shape::sequence) {
-            const auto total = static_cast<std::size_t>(std::ranges::size(object));
+            const auto total = rangeSize(object);
             if (first >= total)
                 return;
             const auto last = count > total - first ? total : first + count;
             auto       it   = std::ranges::begin(object);
             // A random-access range reaches the position at once; any other is walked from its start.
             std::ranges::advance(it, static_cast<std::ranges::range_difference_t<T>>(first), std::ranges::end(object));
-            for (std::size_t position = first; position < last && it != std::ranges::end(object); ++position, ++it)
-                if (!element(position, *it, each))
+            for (std::size_t position = first; position < last && it != std::ranges::end(object); ++position, ++it) {
+                if constexpr (std::is_same_v<std::ranges::range_value_t<T>, bool> && !std::is_lvalue_reference_v<std::ranges::range_reference_t<T>>) {
+                    const bool flag = *it;  // a std::vector<bool> gives a proxy
+                    if (!elementAt(position, flag, each))
+                        return;
+                } else if (!element(position, *it, each))
                     return;
+            }
         } else if constexpr (shape == Shape::paged) {
             std::size_t position = first;
             bool        more     = true;
@@ -982,6 +1139,15 @@ struct Render {
             }
         } else
             static_cast<void>(first), static_cast<void>(each);
+    }
+
+    /// The object a pointer-like value designates; a std::reference_wrapper always designates one.
+    template <typename Wrapper>
+    static auto& unwrap(Wrapper& wrapper) {
+        if constexpr (is_reference_wrapper<std::remove_cv_t<Wrapper>>::value)
+            return wrapper.get();
+        else
+            return *wrapper;
     }
 
     static std::optional<std::string> key(const NodeRef& node, std::size_t position) {
@@ -1038,7 +1204,15 @@ struct Render {
                                           && (shape == Shape::boolean || parsedInteger || shape == Shape::real || shape == Shape::bitset
                                               || std::is_same_v<U, std::string>);
     static constexpr bool hasChildren   = shape == Shape::optional || shape == Shape::variant || shape == Shape::tuple || shape == Shape::map
-                                          || shape == Shape::sequence || shape == Shape::paged || shape == Shape::described;
+                                          || shape == Shape::sequence || shape == Shape::paged || shape == Shape::described || shape == Shape::pointer
+                                          || shape == Shape::expected || shape == Shape::adaptor || shape == Shape::grid;
+    /// Whether a child is reached at once: false for a range, or the container of an adaptor, that is walked from its start.
+    static constexpr bool reachesDirectly = [] {
+        if constexpr (shape == Shape::adaptor)
+            return std::ranges::random_access_range<typename U::container_type>;
+        else
+            return !((shape == Shape::map || shape == Shape::sequence) && !std::ranges::random_access_range<T>);
+    }();
 
     static constexpr NodeOps ops{.kind        = &kind,
                                  .value       = &value,
@@ -1049,8 +1223,8 @@ struct Render {
                                  .editor      = editable ? &editor : nullptr,
                                  .container   = hasChildren,
                                  .keyed       = KeyedPagedSource<T>,
-                                 .alternative = shape == Shape::variant,
-                                 .direct      = !((shape == Shape::map || shape == Shape::sequence) && !std::ranges::random_access_range<T>),
+                                 .alternative = shape == Shape::variant || shape == Shape::expected,
+                                 .direct      = reachesDirectly,
                                  .letter      = shape == Shape::described ? '.' : '#'};
 };
 

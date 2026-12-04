@@ -20,15 +20,21 @@
 #include <bitset>
 #include <chrono>
 #include <cstdint>
+#include <deque>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <queue>
+#include <set>
 #include <source_location>
 #include <span>
+#include <stack>
 #include <string>
 #include <system_error>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using namespace webfront::bdd;
@@ -120,48 +126,63 @@ struct IntroBrowser {
 
 }  // namespace
 
-const Scenario introTypescriptTypes{"The types of the bridge are written as TypeScript declares them (ADR-027, section 7)", {"inspector"}, [] {
-                                        then("scalars and strings have their TypeScript names", [] {
-                                            requireEqual(inspect::typescriptType<void>(), std::string{"void"});
-                                            requireEqual(inspect::typescriptType<bool>(), std::string{"boolean"});
-                                            requireEqual(inspect::typescriptType<int>(), std::string{"number"});
-                                            requireEqual(inspect::typescriptType<double>(), std::string{"number"});
-                                            requireEqual(inspect::typescriptType<std::size_t>(), std::string{"number"});
-                                            requireEqual(inspect::typescriptType<const std::string&>(), std::string{"string"});
-                                            requireEqual(inspect::typescriptType<std::string_view>(), std::string{"string"});
-                                        });
-                                        then("numbers in a container are a typed array, and a bitset its packed bytes", [] {
-                                            requireEqual(inspect::typescriptType<std::vector<std::uint8_t>>(), std::string{"Uint8Array"});
-                                            requireEqual(inspect::typescriptType<std::vector<std::int32_t>>(), std::string{"Int32Array"});
-                                            requireEqual(inspect::typescriptType<std::array<float, 3>>(), std::string{"Float32Array"});
-                                            requireEqual(inspect::typescriptType<std::span<const double>>(), std::string{"Float64Array"});
-                                            requireEqual(inspect::typescriptType<std::vector<std::uint64_t>>(), std::string{"BigUint64Array"});
-                                            requireEqual(inspect::typescriptType<std::bitset<9>>(), std::string{"Uint8Array"});
-                                        });
-                                        then("tuples, pairs and lists are written from their elements", [] {
-                                            requireEqual(inspect::typescriptType<std::tuple<int, std::string>>(), std::string{"[number, string]"});
-                                            requireEqual(inspect::typescriptType<std::pair<bool, double>>(), std::string{"[boolean, number]"});
-                                            requireEqual(inspect::typescriptType<std::vector<std::string>>(), std::string{"string[]"});
-                                            requireEqual(inspect::typescriptType<std::vector<std::tuple<double, std::string>>>(),
-                                                         std::string{"[number, string][]"});
-                                            requireEqual(inspect::typescriptType<std::tuple<std::vector<std::string>, double>>(),
-                                                         std::string{"[string[], number]"});
-                                        });
-                                        then("a type the bridge does not carry is unknown", [] {
-                                            struct Opaque { };
-                                            requireEqual(inspect::typescriptType<Opaque>(), std::string{"unknown"});
-                                        });
-                                        then("a signature names its parameters and always returns a Promise", [] {
-                                            requireEqual(inspect::typescriptSignature({}, "void"), std::string{"() => Promise<void>"});
-                                            requireEqual(inspect::typescriptSignature({"number", "string"}, "boolean"),
-                                                         std::string{"(a: number, b: string) => Promise<boolean>"});
-                                            const auto many = inspect::typescriptSignature(std::vector<std::string>(27, "number"), "void");
-                                            require(many.contains("z: number, a1: number"));
-                                            const auto bounded = inspect::typescriptSignature(std::vector<std::string>(200, "Float64Array"), "void");
-                                            require(bounded.size() <= inspect::maxSignatureBytes);
-                                            require(bounded.ends_with("\xE2\x80\xA6"));
-                                        });
-                                    }};
+const Scenario introTypescriptTypes{
+    "The types of the bridge are written as TypeScript declares them (ADR-027, section 7)",
+    {"inspector"},
+    [] {
+        then("scalars and strings have their TypeScript names", [] {
+            requireEqual(inspect::typescriptType<void>(), std::string{"void"});
+            requireEqual(inspect::typescriptType<bool>(), std::string{"boolean"});
+            requireEqual(inspect::typescriptType<int>(), std::string{"number"});
+            requireEqual(inspect::typescriptType<double>(), std::string{"number"});
+            requireEqual(inspect::typescriptType<std::size_t>(), std::string{"number"});
+            requireEqual(inspect::typescriptType<const std::string&>(), std::string{"string"});
+            requireEqual(inspect::typescriptType<std::string_view>(), std::string{"string"});
+        });
+        then("numbers in a container are a typed array, and a bitset its packed bytes", [] {
+            requireEqual(inspect::typescriptType<std::vector<std::uint8_t>>(), std::string{"Uint8Array"});
+            requireEqual(inspect::typescriptType<std::vector<std::int32_t>>(), std::string{"Int32Array"});
+            requireEqual(inspect::typescriptType<std::array<float, 3>>(), std::string{"Float32Array"});
+            requireEqual(inspect::typescriptType<std::span<const double>>(), std::string{"Float64Array"});
+            requireEqual(inspect::typescriptType<std::vector<std::uint64_t>>(), std::string{"BigUint64Array"});
+            requireEqual(inspect::typescriptType<std::bitset<9>>(), std::string{"Uint8Array"});
+        });
+        then("tuples, pairs and lists are written from their elements", [] {
+            requireEqual(inspect::typescriptType<std::tuple<int, std::string>>(), std::string{"[number, string]"});
+            requireEqual(inspect::typescriptType<std::pair<bool, double>>(), std::string{"[boolean, number]"});
+            requireEqual(inspect::typescriptType<std::vector<std::string>>(), std::string{"string[]"});
+            requireEqual(inspect::typescriptType<std::vector<std::tuple<double, std::string>>>(), std::string{"[number, string][]"});
+            requireEqual(inspect::typescriptType<std::tuple<std::vector<std::string>, double>>(), std::string{"[string[], number]"});
+        });
+        then("a type the bridge does not carry is unknown", [] {
+            struct Opaque { };
+            requireEqual(inspect::typescriptType<Opaque>(), std::string{"unknown"});
+            // The containers of the standard library (#757).
+            requireEqual(inspect::typescriptType<std::deque<std::int16_t>>(), std::string{"Int16Array"});
+            requireEqual(inspect::typescriptType<std::set<std::string>>(), std::string{"string[]"});
+            requireEqual(inspect::typescriptType<std::vector<bool>>(), std::string{"boolean[]"});
+            requireEqual(inspect::typescriptType<std::vector<long long>>(), std::string{"BigInt64Array"});
+            requireEqual((inspect::typescriptType<std::map<std::string, double>>()), std::string{"[string, number][]"});
+            requireEqual(inspect::typescriptType<std::optional<std::string>>(), std::string{"string | null"});
+            requireEqual(inspect::typescriptType<std::vector<std::optional<double>>>(), std::string{"(number | null)[]"});
+            requireEqual((inspect::typescriptType<std::map<std::string, std::vector<std::optional<double>>>>()), std::string{"[string, (number | null)[]][]"});
+            requireEqual((inspect::typescriptType<std::variant<std::monostate, double, std::string>>()), std::string{"[0, null] | [1, number] | [2, string]"});
+            requireEqual((inspect::typescriptType<std::expected<std::vector<int>, std::string>>()), std::string{"[true, Int32Array] | [false, string]"});
+            requireEqual((inspect::typescriptType<std::expected<void, std::string>>()), std::string{"[true, null] | [false, string]"});
+            requireEqual(inspect::typescriptType<std::stack<std::string>>(), std::string{"string[]"});
+            requireEqual(inspect::typescriptType<std::priority_queue<int>>(), std::string{"Int32Array"});
+            requireEqual(inspect::typescriptType<std::vector<std::vector<std::string>>>(), std::string{"string[][]"});
+        });
+        then("a signature names its parameters and always returns a Promise", [] {
+            requireEqual(inspect::typescriptSignature({}, "void"), std::string{"() => Promise<void>"});
+            requireEqual(inspect::typescriptSignature({"number", "string"}, "boolean"), std::string{"(a: number, b: string) => Promise<boolean>"});
+            const auto many = inspect::typescriptSignature(std::vector<std::string>(27, "number"), "void");
+            require(many.contains("z: number, a1: number"));
+            const auto bounded = inspect::typescriptSignature(std::vector<std::string>(200, "Float64Array"), "void");
+            require(bounded.size() <= inspect::maxSignatureBytes);
+            require(bounded.ends_with("\xE2\x80\xA6"));
+        });
+    }};
 
 const Scenario introMetadata{"Each registered function keeps its name, its TypeScript signature and where it was registered (ADR-027, section 7)",
                              {"inspector"},
