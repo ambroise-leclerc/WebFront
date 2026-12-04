@@ -610,18 +610,25 @@ public:
         writeTable("CppFunctions", functions);
         if (!spaces.empty())
             writeTable("SpaceFunctions", spaces);
-        // What webFront.list() returns is not an array: an argument that is a list takes it, or a plain short array.
-        text += "\ndeclare const webFrontList: unique symbol;\n"
-                "\ninterface WebFrontList<T> {\n"
-                "    readonly [webFrontList]: T;\n"
-                "}\n"
-                "\ntype WebFrontEntries<E> = E extends readonly [infer K, infer V] ? ReadonlyMap<WebFrontInput<K>, WebFrontInput<V>> : never;\n"
-                "\ntype WebFrontInput<T> = T extends ArrayBufferView\n"
-                "    ? T | (T extends { readonly [index: number]: infer E } ? WebFrontList<E> | readonly E[] : never)\n"
+        // What webFront.list() returns is not an array: an argument that is a list takes it, or a plain short array. A list
+        // also takes a Set or a Map, named only when something is a list: a project need not know them otherwise.
+        const bool lists = text.find("[]") != std::string::npos;
+        text            += "\ndeclare const webFrontList: unique symbol;\n"
+                           "\ninterface WebFrontList<T> {\n"
+                           "    readonly [webFrontList]: T;\n"
+                           "}\n";
+        if (lists)
+            text += "\ntype WebFrontEntries<E> = E extends readonly [infer K, infer V] ? ReadonlyMap<WebFrontInput<K>, WebFrontInput<V>> : never;\n";
+        // The bridge encodes no lone bigint: the numbers of a list or of a plain array are numbers, for 64 bits too.
+        text += "\ntype WebFrontInput<T> = T extends ArrayBufferView\n"
+                "    ? T | WebFrontList<number> | readonly number[]\n"
                 "    : T extends readonly unknown[]\n"
                 "        ? { [K in keyof T]: WebFrontInput<T[K]> }\n"
                 "            | (number extends T[\"length\"]\n"
-                "                ? WebFrontList<WebFrontInput<T[number]>> | ReadonlySet<WebFrontInput<T[number]>> | WebFrontEntries<T[number]>\n"
+                "                ? WebFrontList<WebFrontInput<T[number]>>";
+        if (lists)
+            text += " | ReadonlySet<WebFrontInput<T[number]>> | WebFrontEntries<T[number]>";
+        text += "\n"
                 "                : never)\n"
                 "        : T;\n"
                 "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n";
