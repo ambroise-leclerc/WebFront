@@ -4,6 +4,8 @@ import {publish, readProject} from './io.mjs';
 import {defaultBindingsPath} from './manifest.mjs';
 
 const encoder = new TextEncoder(), decoder = new TextDecoder();
+// The answers of an application that cannot be asked: the page is not admitted, or its library predates the function.
+const unreachable = ['webfront.inspector.denied', 'webfront.notFound'];
 const declarations = bridge => bridge.cppFunction('webfront.inspector.bindings')();
 export const bindingsPath = manifest => manifest?.bindings ?? defaultBindingsPath;
 
@@ -37,7 +39,11 @@ export async function checkBindings(bridge, manifest) {
     }
     let current;
     try { current = await declarations(bridge); }
-    catch (error) { return `Warning: ${path} was not compared with the application: ${error.message}\r\n`; }
+    catch (error) {
+        // Any other failure says that the application cannot write its declarations (two structures of one name).
+        if (!unreachable.includes(error?.code)) throw new Error(`The application cannot write its declarations: ${error.message}`);
+        return `Warning: ${path} was not compared with the application: ${error.message}\r\n`;
+    }
     if (current !== text) throw new Error(`${path} is stale: the C++ functions of the application changed. Run wf bindings, then wf check.`);
     return '';
 }

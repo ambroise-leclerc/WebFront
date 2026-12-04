@@ -1,10 +1,30 @@
 import {announceAutomation,clipText,createAutomationRunner,createPreviewInspector,fitCompletion,onAutomationNotice} from '../../../js/developer/environment/automation.mjs';
 import {exclusive,execute,runNonInteractive} from '../../../js/developer/environment/runtime.mjs';
+import {checkBindings} from '../../../js/developer/environment/bindings.mjs';
 import {rejects} from '../support.mjs';
 import {memoryBridge} from '../memory-bridge.mjs';
 import {setManifestDirectory} from '../../../js/developer/environment/manifest.mjs';
 import {withTimers} from '../timers.mjs';
 import {showPreview} from '../../../js/developer/environment/development.mjs';
+
+describe('Declarations of the C++ functions', () => {
+    // A project whose declarations file holds 'old', and an application that answers `declarations`.
+    const bridge = declarations => ({cppFunction: name => name === 'webfront.inspector.bindings' ? declarations
+        : async () => new TextEncoder().encode('old')});
+    const failure = (code, message) => async () => { throw Object.assign(new Error(message), {code}); };
+
+    it('refuses a stale file, and an application that cannot write its declarations', async () => {
+        await rejects(checkBindings(bridge(async () => 'new'), {}), /ui\/webfront-bindings\.d\.ts is stale/);
+        await rejects(checkBindings(bridge(failure('webfront.error', 'Two described structures are named Point')), {}),
+            /cannot write its declarations: Two described structures/);
+    });
+
+    it('only warns when the application cannot be asked', async () => {
+        for (const code of ['webfront.inspector.denied', 'webfront.notFound'])
+            expect(await checkBindings(bridge(failure(code, 'no answer')), {})).toContain('was not compared');
+        expect(await checkBindings(bridge(async () => 'old'), {})).toBe('');
+    });
+});
 
 describe('Developer automation', () => {
     it('arbitrates human and agent commands but permits nested wf execution', async () => {
