@@ -983,14 +983,15 @@ check` then refuses an unknown name, a wrong argument or a misused result. The f
 and can be versioned. `wf check` also refuses a file that no longer matches the application (`... is stale`), and a
 missing file that the manifest names.
 
-A page of a [space](SPACES.md) states the table it sees, where the space's functions come before the application's:
+`SpaceFunctions` has one table per family of spaces, under its prefix. A page of a [space](SPACES.md) states which one
+it sees, where the space's functions come before the application's:
 
 ```ts
-const space = webFront as unknown as WebFrontBridge<SpacePageFunctions>;
+const space = webFront as unknown as WebFrontBridge<SpacePageFunctions<"/room/">>;
 ```
 
 Limits: parameters are named `a`, `b`...; the functions of [spaces](SPACES.md) are listed in `SpaceFunctions` only while
-their space exists; the JavaScript functions that C++ calls are not declared; the application answers only an admitted
+their space exists, and the spaces of one family are merged; the JavaScript functions that C++ calls are not declared; the application answers only an admitted
 view (`isLocalClient()`), otherwise `wf check` says the file was not compared. The manifest key `"bindings"` needs
 environment 1.3.1: an older one refuses it.
 

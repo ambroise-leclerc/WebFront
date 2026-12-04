@@ -115,10 +115,11 @@ const Scenario registryBindings{
             const auto one  = add(first, "say \"hi\"", "() => Promise<void>", "/room/a/");
             const auto two  = add(first, "say \"hi\"", "(a: number) => Promise<void>", "/room/b/");
             const auto text = first.bindings();
-            require(
-                text.find(
-                    "interface SpaceFunctions {\n    \"say \\\"hi\\\"\": WebFrontCall<() => Promise<void>> & WebFrontCall<(a: number) => Promise<void>>;\n}")
-                != string::npos);
-            require(text.find("type SpacePageFunctions = SpaceFunctions & Omit<CppFunctions, keyof SpaceFunctions>;") != string::npos);
+            require(text.find("interface SpaceFunctions {\n    \"/room/\": {\n        \"say \\\"hi\\\"\": "
+                              "WebFrontCall<() => Promise<void>> & WebFrontCall<(a: number) => Promise<void>>;\n    };\n}")
+                    != string::npos);
+            const auto other = add(first, "move", "() => Promise<void>", "/game/a/");
+            require(first.bindings().find("    \"/game/\": {\n        \"move\":") != string::npos);
+            require(text.find("type SpacePageFunctions<S extends keyof SpaceFunctions> =") != string::npos);
         });
     }};

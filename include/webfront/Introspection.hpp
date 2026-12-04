@@ -597,12 +597,14 @@ public:
      * The functions of WebFront (`webfront.*`) are left out. Throws std::logic_error for two structures of one name.
      */
     [[nodiscard]] std::string bindings() const {
-        std::map<std::string, std::set<std::string>> functions, spaces;
-        std::vector<StructureDeclaration>            structures;
+        // The functions of the application, and those of each family of spaces under the prefix its spaces share.
+        std::map<std::string, std::set<std::string>>                        functions;
+        std::map<std::string, std::map<std::string, std::set<std::string>>> spaces;
+        std::vector<StructureDeclaration>                                   structures;
         for (const auto& record : alive(0)) {
             if (record->name.starts_with("webfront."))
                 continue;
-            (record->scope.empty() ? functions : spaces)[record->name].insert(record->wholeSignature);
+            (record->scope.empty() ? functions : spaces[familyOf(record->scope)])[record->name].insert(record->wholeSignature);
             for (const auto& structure : record->structures)
                 if (std::ranges::none_of(structures, [&](const auto& known) {
                         return known.type == structure.type;
@@ -615,20 +617,27 @@ public:
         std::string text = "// Written by `wf bindings` from the C++ functions the application registers. Do not edit.\n";
         for (const auto& structure : structures)
             text += "\n" + structure.text;
-        const auto writeTable = [&text](std::string_view name, const auto& entries) {
-            text += "\ninterface " + std::string(name) + " {\n";
+        const auto writeEntries = [&text](const auto& entries, std::string_view indent) {
             for (const auto& [function, signatures] : entries) {
                 // Spaces may register one name with several signatures: an intersection of functions is callable as each.
                 std::string type;
                 for (const auto& signature : signatures)
                     type += (type.empty() ? "" : " & ") + ("WebFrontCall<" + signature + ">");
-                text += "    " + detail::quoted(function) + ": " + type + ";\n";
+                text += std::string(indent) + detail::quoted(function) + ": " + type + ";\n";
+            }
+        };
+        text += "\ninterface CppFunctions {\n";
+        writeEntries(functions, "    ");
+        text += "}\n";
+        if (!spaces.empty()) {
+            text += "\ninterface SpaceFunctions {\n";
+            for (const auto& [family, entries] : spaces) {
+                text += "    " + detail::quoted(family) + ": {\n";
+                writeEntries(entries, "        ");
+                text += "    };\n";
             }
             text += "}\n";
-        };
-        writeTable("CppFunctions", functions);
-        if (!spaces.empty())
-            writeTable("SpaceFunctions", spaces);
+        }
         // What webFront.list() returns is not an array: an argument that is a list takes it, a plain short array, a Set,
         // or a Map for entries. Each helper is named only when a signature needs it, so that a project need not know the
         // library types of what it does not use. A std::bitset takes its packed Uint8Array and nothing else.
@@ -666,7 +675,7 @@ public:
                 "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n";
         // A page of a space sees its functions before the application's: it states so by the type it gives webFront.
         if (!spaces.empty())
-            text += "\ntype SpacePageFunctions = SpaceFunctions & Omit<CppFunctions, keyof SpaceFunctions>;\n";
+            text += "\ntype SpacePageFunctions<S extends keyof SpaceFunctions> = SpaceFunctions[S] & Omit<CppFunctions, keyof SpaceFunctions[S]>;\n";
         text                           += "\ninterface WebFrontBridge" + std::string(spaces.empty() ? "" : "<Functions = CppFunctions>") + " {\n";
         const std::string functionTable = spaces.empty() ? "CppFunctions" : "Functions";
         text                           += "    readonly ready: Promise<void>;\n"
@@ -678,6 +687,15 @@ public:
                                             "}\n"
                                             "\ndeclare const webFront: WebFrontBridge;\n";
         return text;
+    }
+
+    /// The prefix of the family of the space at `scope` ("/room/a/" gives "/room/"): what the spaces of a family share,
+    /// whichever of them exist when the declarations are written.
+    [[nodiscard]] static std::string familyOf(std::string_view scope) {
+        if (scope.ends_with('/'))
+            scope.remove_suffix(1);
+        const auto slash = scope.rfind('/');
+        return std::string{scope.substr(0, slash == std::string_view::npos ? 0 : slash + 1)};
     }
 
     /// The function registered under that name (and in that space), if it still is.
