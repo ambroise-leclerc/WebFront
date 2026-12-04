@@ -339,6 +339,18 @@ describe('WebFront browser integration', () => {
         expect(await webFront.cppFunction('expectedFromCpp')(false)).toEqual([false, 'refused']);
     });
 
+    it('exchanges a named C++ structure as the tuple of its fields, and C++ enforces its bounds', async () => {
+        const settings = [7, 'demo', true, [1.5, -2], webFront.list([[0, 0], [3, 4]]), new Map([['a', 1], ['b', 2]]), null];
+        expect(await webFront.cppFunction('settingsEcho')(settings))
+            .toEqual([7, 'demo', true, [1.5, -2], [[0, 0], [3, 4]], [['a', 1], ['b', 2]], null]);
+        const withNote = [1, '', false, [0, 0], webFront.list([]), new Map(), 'note'];
+        expect(await webFront.cppFunction('settingsEcho')(withNote)).toEqual([1, '', false, [0, 0], [], [], 'note']);
+        await expectAsync(webFront.cppFunction('settingsEcho')([11, 'demo', true, [0, 0], webFront.list([]), new Map(), null]))
+            .toBeRejectedWithError(/speed of Settings is outside its bounds/);
+        await expectAsync(webFront.cppFunction('settingsEcho')([7, 'demo', true])).toBeRejectedWithError(/Settings has 7 fields but 3 were given/);
+        expect(await webFront.cppFunction('pointsFromCpp')()).toEqual([[1, 2], [3, -4]]);
+    });
+
     it('decodes nested lists up to the shared depth and unifies the shapes of their elements', () => {
         const encode = value => {
             const view = new DataView(new ArrayBuffer(webFront.parameterSize(value)));

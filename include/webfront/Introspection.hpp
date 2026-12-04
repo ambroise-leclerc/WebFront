@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -120,6 +121,8 @@ template <typename T>
         return "string";
     else if constexpr (msg::is_bitset_v<U>)
         return "Uint8Array";
+    else if constexpr (bridge::described<U>)
+        return std::string{bridge::structName<U>()};
     else if constexpr (msg::is_optional_v<U>)
         return typescriptName<typename U::value_type>() + " | null";
     else if constexpr (typescript_variant<U>::value)
@@ -156,6 +159,26 @@ template <typename T>
 template <typename T>
 [[nodiscard]] std::string typescriptType() {
     return detail::typescriptName<T>();
+}
+
+/**
+ * The TypeScript declaration of the described structure T (bridge::Struct<T>): a labelled tuple, since a structure
+ * crosses the bridge as the tuple of its fields. The bounds of its numeric fields are written in its comment.
+ *
+ *     // speed: 1 to 10
+ *     export type Settings = [speed: number, title: string];
+ */
+template <typename T>
+    requires bridge::described<T> && std::default_initializable<T>
+[[nodiscard]] std::string typescriptDeclaration() {
+    std::string fields, bounds;
+    const T     object{};
+    bridge::forEachField(object, [&](const auto& member, const auto& value) {
+        fields += (fields.empty() ? "" : ", ") + std::string(member.name) + ": " + detail::typescriptName<decltype(value)>();
+        if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
+            bounds += (bounds.empty() ? "" : "; ") + std::string(member.name) + ": " + std::format("{} to {}", member.min, member.max);
+    });
+    return (bounds.empty() ? std::string{} : "/** " + bounds + " */\n") + "export type " + std::string{bridge::structName<T>()} + " = [" + fields + "];\n";
 }
 
 /// The signature of a function as a page declares it: `(a: number, b: string) => Promise<string>`. A call from JavaScript

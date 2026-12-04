@@ -168,8 +168,8 @@ are retained for investigation; diagnostics alone do not establish a correction.
 - Bridge calls from JavaScript always return Promises and reject on failure, including `void`
   callbacks. Untyped C++ calls are fire-and-forget; typed calls return futures. Result types
   are scalar, string, tuple, numeric typed-array and packed bitset values, and the containers of the standard library
-  (sequences, sets, maps, adaptors, `std::optional`, `std::variant`, `std::expected`), nested; named structures do not
-  cross it. Strings and messages are bounded by the buffers policy's message size (64 MiB by default), and the element
+  (sequences, sets, maps, adaptors, `std::optional`, `std::variant`, `std::expected`), nested, and the structures an application describes with `bridge::Struct<T>`, as the tuple of their fields
+  (plain JavaScript objects do not cross it). Strings and messages are bounded by the buffers policy's message size (64 MiB by default), and the element
   headers and lone scalars of a list by its `functionCallBufferSize`. See [bridge types](BRIDGE_TYPES.md) and
   [ADR-003](adr/ADR-003-protocole-binaire-et-bornes.md).
 - `webfront::Task`, `app.spawn` / `ui.spawn` and `TaskHandle` provide owned coroutine lifetime

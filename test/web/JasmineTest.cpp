@@ -25,6 +25,7 @@
 #include "../../examples/host-loop/HostLoopUI.hpp"
 #include "../../examples/life/react/LifeReact.hpp"
 #include "../driver/WfDriver.hpp"
+#include "../unit/BridgeStructsFixture.hpp"
 #include "../unit/FormsSettings.hpp"
 #include "RejectedWebSocketServer.hpp"
 
@@ -578,6 +579,16 @@ private:
         });
         webFront->cppFunction("expectedFromCpp", [](bool succeed) {
             return succeed ? expected<vector<int32_t>, string>{vector<int32_t>{1, 2, 3}} : expected<vector<int32_t>, string>{unexpect, "refused"};
+        });
+        // A named structure (#756): the tuple of its fields, checked against its bounds when it comes from the page.
+        webFront->cppFunction("settingsEcho", [](const bridge_fixture::Settings& value) {
+            return value;
+        });
+        webFront->cppFunction("pointsFromCpp", [] {
+            return vector<bridge_fixture::Point>{
+                {1,  2},
+                {3, -4}
+            };
         });
         webFront->cppFunction("priorityFromCpp", [] {
             priority_queue<int32_t> queue;
