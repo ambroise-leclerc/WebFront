@@ -752,8 +752,13 @@
 
         openStream(name, args, {signal, latest = false}) {
             const values = [], readers = [];
-            let started = false, ended = null, callId = 0, pending = null;
+            let started = false, ended = null, closed = false, callId = 0, pending = null;
             const serve = () => {
+                // An abort drops what was not read, also once C++ has ended the stream, until the iterator is done.
+                if (signal?.aborted && !closed && (values.length || (ended && !("error" in ended)))) {
+                    values.length = 0;
+                    ended = {error: signal.reason};
+                }
                 while (readers.length && (values.length || ended)) {
                     const reader = readers.shift();
                     if (values.length)
@@ -761,8 +766,11 @@
                     else if ("error" in ended) {
                         reader.reject(ended.error);
                         ended = {};  // an iterator throws once, then is done
-                    } else
+                        closed = true;
+                    } else {
+                        closed = true;
                         reader.resolve({value: undefined, done: true});
+                    }
                 }
             };
             const finish = end => { ended ??= end; serve(); };
@@ -792,7 +800,9 @@
                 }),
                 return: value => {
                     values.length = 0;
-                    finish({});
+                    ended = {};  // also over a failure not read yet
+                    closed = true;
+                    serve();
                     if (pending && this.abandonCall(callId, pending))
                         pending.resolve(undefined);  // releases its listeners
                     return Promise.resolve({value, done: true});

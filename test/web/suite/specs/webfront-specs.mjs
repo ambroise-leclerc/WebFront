@@ -665,6 +665,26 @@ describe('WebFront browser integration', () => {
         await expectAsync(webFront.cppFunction('integerInCpp')(4)).toBeResolvedTo(4);
     });
 
+    it('applies abort and return to what a finished stream still holds', async () => {
+        const finished = async () => {
+            for (let waits = 0; waits < 500 && webFront.pendingCalls.size; ++waits)
+                await new Promise(resolve => setTimeout(resolve, 10));
+        };
+        const controller = new AbortController();
+        const aborted = webFront.cppStream('countingStream', {signal: controller.signal})(3, '');
+        await aborted.next();
+        await finished();
+        controller.abort('enough');
+        await expectAsync(aborted.next()).toBeRejectedWith('enough');
+        await expectAsync(aborted.next()).toBeResolvedTo({value: undefined, done: true});
+
+        const returned = webFront.cppStream('countingStream')(1, 'never read');
+        await returned.next();
+        await finished();
+        await returned.return();
+        await expectAsync(returned.next()).toBeResolvedTo({value: undefined, done: true});
+    });
+
     it('rejects a pending deferred call when its browser connection closes', async () => {
         const bridge = new WebFrontBridge();
         await bridge.ready;
