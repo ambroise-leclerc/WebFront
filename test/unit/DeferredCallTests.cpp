@@ -41,6 +41,13 @@ struct DeferredNet : testing::InjectableNetworking {
             return Socket{};
         });
     }
+    /// A timer is a gate the test opens.
+    static testing::ManualSender ResumeAfter(Acceptor&, std::chrono::milliseconds) {
+        return testing::ManualSender([](testing::ManualSender::Completion completion) {
+            timers.push_back(std::move(completion));
+        });
+    }
+    static inline std::vector<testing::ManualSender::Completion> timers;
 };
 
 using DeferredApp = BasicWF<DeferredNet, fs::DefaultFS>;
@@ -127,6 +134,7 @@ struct DeferredFresh {
         Socket::reset();
         deferredGates.open.clear();
         DeferredNet::accepted = false;
+        DeferredNet::timers.clear();
     }
 };
 
@@ -146,6 +154,7 @@ struct DeferredBrowser {
         app.shutdown();
         Socket::reset();
         deferredGates.open.clear();
+        DeferredNet::timers.clear();
     }
 };
 
@@ -296,6 +305,49 @@ const Scenario callReuses{"A call that reuses the identifier of a running call i
                               });
                           }};
 
+/// The browser abandons a call: the header alone, with the identifier.
+std::vector<std::byte> cancelMessage(msg::CallId callId) {
+    msg::FunctionCallHeader<msg::Command::cancelCall> header;
+    header.callId = callId;
+    return testing::clientFrame(std::as_bytes(std::span(&header, 1)));
+}
+
+const Scenario cancelStops{"A cancellation from the browser stops the task of that call alone, which sends nothing", {"deferred"}, [] {
+                               DeferredBrowser    browser;
+                               std::weak_ptr<int> observed;
+                               browser.app.cppFunction<ResultTask<std::string>>("watched", [&observed] {
+                                   return watchedLater(&observed, std::make_shared<int>(1));
+                               });
+                               browser.app.cppFunction("echoLater", &echoLater);
+                               browser.connect();
+                               browser.call("watched", 8);
+                               browser.call("echoLater", 9, "other");
+                               require(!observed.expired());
+                               when("the browser cancels the first call", [&] {
+                                   Socket::receive(cancelMessage(8));
+                                   then("its task is stopped and destroyed, without any answer", [&] {
+                                       require(observed.expired());
+                                       require(!Socket::wrote("late"));
+                                       require(!Socket::wrote("webfront.cancelled"));
+                                   });
+                                   then("the other call still answers, and the identifier is free again", [&] {
+                                       deferredGates.release(1);
+                                       require(Socket::wrote("answered:other"));
+                                       browser.call("echoLater", 8, "again");
+                                       require(deferredGates.open.size() == 3);
+                                   });
+                               });
+                               when("a cancellation names no running call", [&] {
+                                   Socket::receive(cancelMessage(1234));
+                                   Socket::receive(cancelMessage(0));
+                                   then("it is ignored", [&] {
+                                       require(!observed.expired());
+                                       deferredGates.release(1);
+                                       require(Socket::wrote("answered:other"));
+                                   });
+                               });
+                           }};
+
 const Scenario disconnectionBrowser{"The disconnection of the browser stops its deferred calls and drops their answers", {"deferred"}, [] {
                                         DeferredBrowser    browser;
                                         std::weak_ptr<int> observed;
@@ -408,3 +460,33 @@ const Scenario callUnknown{"A call to an unknown function is rejected with the n
                                    require(Socket::wrote("was not found"));
                                });
                            }};
+
+const Scenario callDelays{"A typed call to JavaScript that is not answered within its delay fails with webfront.timeout", {"deferred"}, [] {
+                              DeferredBrowser                browser;
+                              std::optional<DeferredApp::UI> ui;
+                              browser.app.onUIStarted([&ui](DeferredApp::UI started) {
+                                  ui.emplace(started);
+                              });
+                              browser.connect();
+                              require(ui.has_value());
+                              const auto codeOf = [](std::future<int>& result) {
+                                  try {
+                                      static_cast<void>(result.get());
+                                  } catch (const BridgeError& error) {
+                                      return error.code();
+                                  }
+                                  return std::string("answered");
+                              };
+                              when("a call with a delay is sent and its delay passes", [&] {
+                                  auto result = ui->jsFunction<int>("silent").timeout(std::chrono::milliseconds(50))();
+                                  require(DeferredNet::timers.size() == 1);
+                                  require(result.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
+                                  DeferredNet::timers.front().complete({}, 0);
+                                  then("the future fails with the code of a timeout, and the connection stays", [&] {
+                                      require(codeOf(result) == bridge_code::timeout);
+                                      auto next = ui->jsFunction<int>("silent")();
+                                      require(next.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
+                                      require(DeferredNet::timers.size() == 1);  // no delay, no timer
+                                  });
+                              });
+                          }};

@@ -13,10 +13,12 @@
 #include "weblink/CallFrame.hpp"
 #include "weblink/PendingCalls.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -51,6 +53,13 @@ class BrowserCallSender {
     std::shared_ptr<inspect::JsCallSource> counters;  // where the inspectors' count of this function is found, or null
     std::string                            name;
 
+public:
+    /// Starts the delay of a call once it is sent; empty for a call without one.
+    using Deadline = std::function<void(const std::weak_ptr<Registry>&, msg::CallId)>;
+
+private:
+    Deadline deadline;
+
     template <typename Receiver>
     struct State : std::enable_shared_from_this<State<Receiver>> {
         using Token = ex::stop_token_of_t<ex::env_of_t<Receiver>>;
@@ -76,19 +85,22 @@ class BrowserCallSender {
         std::shared_ptr<inspect::JsCallSource>                                  counters;
         std::string                                                             name;
         std::shared_ptr<inspect::JsCallCounter>                                 counter;
+        Deadline                                                                deadline;
 
         State(Receiver                               r,
               std::weak_ptr<Registry>                calls,
               std::weak_ptr<Socket>                  ws,
               std::vector<std::byte>                 data,
               std::shared_ptr<inspect::JsCallSource> source,
-              std::string                            function)
+              std::string                            function,
+              Deadline                               limit)
             : receiver(std::move(r)),
               pending(std::move(calls)),
               socket(std::move(ws)),
               payload(std::move(data)),
               counters(std::move(source)),
-              name(std::move(function)) { }
+              name(std::move(function)),
+              deadline(std::move(limit)) { }
 
         void start() noexcept {
             // A call is made when its sender starts, not when it is built: the counter is looked for now, so that a sender
@@ -105,6 +117,8 @@ class BrowserCallSender {
                 stopCallback.emplace(ex::get_stop_token(ex::get_env(receiver)), OnStop{this->weak_from_this()});
                 registerCall();
                 dispatch();
+                if (deadline && id != 0)
+                    deadline(pending, id);
             } catch (...) {
                 finish(Outcome::error, std::current_exception());
             }
@@ -251,17 +265,28 @@ public:
                       std::weak_ptr<Socket>                  ws,
                       std::vector<std::byte>                 data,
                       std::shared_ptr<inspect::JsCallSource> source   = {},
-                      std::string                            function = {})
-        : pending(std::move(calls)), socket(std::move(ws)), payload(std::move(data)), counters(std::move(source)), name(std::move(function)) { }
+                      std::string                            function = {},
+                      Deadline                               limit    = {})
+        : pending(std::move(calls)),
+          socket(std::move(ws)),
+          payload(std::move(data)),
+          counters(std::move(source)),
+          name(std::move(function)),
+          deadline(std::move(limit)) { }
 
     template <typename Receiver>
     auto connect(Receiver receiver) && {
-        return Operation<Receiver>{
-            std::make_shared<State<Receiver>>(std::move(receiver), pending, socket, std::move(payload), std::move(counters), std::move(name))};
+        return Operation<Receiver>{std::make_shared<State<Receiver>>(std::move(receiver),
+                                                                     pending,
+                                                                     socket,
+                                                                     std::move(payload),
+                                                                     std::move(counters),
+                                                                     std::move(name),
+                                                                     std::move(deadline))};
     }
     template <typename Receiver>
     auto connect(Receiver receiver) const& {
-        return Operation<Receiver>{std::make_shared<State<Receiver>>(std::move(receiver), pending, socket, payload, counters, name)};
+        return Operation<Receiver>{std::make_shared<State<Receiver>>(std::move(receiver), pending, socket, payload, counters, name, deadline)};
     }
 };
 }  // namespace webfront::detail
@@ -277,15 +302,28 @@ class JsFunctionSender {
     std::weak_ptr<websocket::WebSocket<Net, Policy>> socket;
     std::shared_ptr<inspect::JsCallSource>           counters;
 
+    WebFront*                 app;
+    std::chrono::milliseconds delay{0};
+
 public:
     /// The connection of a browser that is gone leaves the references empty: started calls report an error.
-    JsFunctionSender(std::string_view functionName, WebFront& wf, WebLinkId id, WebLinkGeneration generation) : name(functionName) {
+    JsFunctionSender(std::string_view functionName, WebFront& wf, WebLinkId id, WebLinkGeneration generation) : name(functionName), app(&wf) {
+        if constexpr (requires { wf.callTimeout(); })
+            delay = wf.callTimeout();
         if constexpr (requires { wf.jsCallSource(); })
             counters = wf.jsCallSource();
         if (const auto link = wf.findLink(id, generation)) {
             pending = link->pendingResults();
             socket  = link->socket();
         }
+    }
+
+    /// Calls fail with `webfront.timeout` when the browser has not answered within `limit` of their start (zero: no
+    /// delay), instead of the delay of WebFrontConfig::callTimeout.
+    [[nodiscard]] JsFunctionSender timeout(std::chrono::milliseconds limit) const {
+        auto bounded  = *this;
+        bounded.delay = limit;
+        return bounded;
     }
 
     auto operator()(auto&&... arguments) const {
@@ -298,7 +336,13 @@ public:
             const auto* data = static_cast<const std::byte*>(buffers[i].data());
             payload.insert(payload.end(), data, data + buffers[i].size());
         }
-        return detail::BrowserCallSender<Net, Policy, R>{pending, socket, std::move(payload), counters, name};
+        typename detail::BrowserCallSender<Net, Policy, R>::Deadline deadline;
+        if constexpr (requires(WebFront& wf) { wf.armCallDeadline(pending, msg::CallId{}, delay); })
+            if (delay > std::chrono::milliseconds::zero())
+                deadline = [wf = app, limit = delay](const std::weak_ptr<detail::PendingCalls<Policy>>& calls, msg::CallId id) {
+                    wf->armCallDeadline(calls, id, limit);
+                };
+        return detail::BrowserCallSender<Net, Policy, R>{pending, socket, std::move(payload), counters, name, std::move(deadline)};
     }
 };
 }  // namespace webfront

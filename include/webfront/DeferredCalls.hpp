@@ -17,7 +17,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -59,9 +58,11 @@ public:
     /// entry, or 0 when the connection closed or a call of that identifier has not been answered yet.
     [[nodiscard]] std::uint64_t reserve(msg::CallId callId) {
         std::lock_guard lock(mutex);
-        if (closed || (callId != 0 && !inFlightIds.insert(callId).second))
+        if (closed || (callId != 0 && keys.contains(callId)))
             return 0;
         const auto key = ++lastKey;
+        if (callId != 0)
+            keys.emplace(callId, key);
         tasks.emplace(key, std::optional<TaskHandle>{});
         return key;
     }
@@ -69,7 +70,7 @@ public:
     /// True while a call with this identifier has been claimed and not yet answered or dropped.
     [[nodiscard]] bool inFlight(msg::CallId callId) const {
         std::lock_guard lock(mutex);
-        return callId != 0 && this->inFlightIds.contains(callId);
+        return callId != 0 && this->keys.contains(callId);
     }
 
     /// Remembers the task that will answer the reserved call, to stop it if the connection closes.
@@ -88,8 +89,22 @@ public:
     /// The call is answered, or dropped: its identifier can be used again.
     void finish(msg::CallId callId, std::uint64_t key) {
         std::lock_guard lock(mutex);
-        inFlightIds.erase(callId);
+        keys.erase(callId);
         tasks.erase(key);
+    }
+
+    /// The browser abandoned this call: its task is asked to stop and will send nothing. An identifier that no running
+    /// call holds is ignored, as the answer may have left just before the browser gave up.
+    void stop(msg::CallId callId) {
+        std::optional<TaskHandle> stopping;
+        {
+            std::lock_guard lock(mutex);
+            if (const auto key = keys.find(callId); key != keys.end())
+                if (const auto task = tasks.find(key->second); task != tasks.end())
+                    stopping = task->second;
+        }
+        if (stopping)  // outside the lock: what observes the stop may complete the call at once
+            stopping->requestStop();
     }
 
     /// The connection closed: every unanswered call is stopped and its late answer will be dropped.
@@ -113,7 +128,7 @@ public:
 
 private:
     mutable std::mutex                                 mutex;
-    std::set<msg::CallId>                              inFlightIds;
+    std::map<msg::CallId, std::uint64_t>               keys;
     std::map<std::uint64_t, std::optional<TaskHandle>> tasks;
     std::uint64_t                                      lastKey = 0;
     bool                                               closed  = false;

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <future>
@@ -35,7 +36,19 @@ template <typename WebFront, typename Result = detail::IgnoreJsResult>
 class JsFunction {
 public:
     JsFunction(std::string_view functionName, WebFront& wf, WebLinkId linkId, WebLinkGeneration connectionGeneration)
-        : name(functionName), webFront(wf), webLinkId(linkId), generation(connectionGeneration) { }
+        : name(functionName), webFront(wf), webLinkId(linkId), generation(connectionGeneration) {
+        if constexpr (requires { wf.callTimeout(); })
+            delay = wf.callTimeout();
+    }
+
+    /// The calls of a typed function fail with `webfront.timeout` when the browser has not answered within `limit`
+    /// (zero: no delay), instead of the delay of WebFrontConfig::callTimeout.
+    [[nodiscard]] JsFunction timeout(std::chrono::milliseconds limit) const {
+        static_assert(!std::is_same_v<Result, detail::IgnoreJsResult>, "A call that ignores its result has no delay: use jsFunction<R>");
+        auto bounded  = *this;
+        bounded.delay = limit;
+        return bounded;
+    }
 
     auto operator()(auto&&... ts) {
         msg::FunctionCall<typename WebFront::BufferPolicy> command;
@@ -63,8 +76,11 @@ public:
             }
             auto [callId, result] = link->template expectResult<Result>(std::move(counter));
             command.setCallId(callId);
-            if (callId != 0)
+            if (callId != 0) {
                 link->sendFrame(std::move(frame));
+                if constexpr (requires { webFront.armCallDeadline(link->pendingResults(), callId, delay); })
+                    webFront.armCallDeadline(link->pendingResults(), callId, delay);
+            }
             // Structured bindings are not implicitly movable on return, so a move-only future would be
             // copied here. Newer libc++ accepts it; Apple Clang rejects it outright.
             return std::move(result);
@@ -72,10 +88,11 @@ public:
     }
 
 private:
-    std::string       name;
-    WebFront&         webFront;
-    WebLinkId         webLinkId;
-    WebLinkGeneration generation;
+    std::string               name;
+    WebFront&                 webFront;
+    WebLinkId                 webLinkId;
+    WebLinkGeneration         generation;
+    std::chrono::milliseconds delay{0};
 };
 
 }  // namespace webfront

@@ -250,6 +250,7 @@ public:
 private:
     TestWF*                           webFront{};
     atomic<bool>                      echoHeld{false};  // heldEcho answers once releaseHeldEcho cleared it
+    atomic<int>                       abandonedCalls{0};
     optional<RejectedWebSocketServer> rejectedWebSocket;
     optional<TaskHandle>              cancelledTask;
     TestState                         state;
@@ -464,6 +465,29 @@ private:
             co_await app->resumeAfter(chrono::milliseconds(10));
         co_return "held:" + value;
     }
+    /// Never answers by itself (thirty seconds at most): `ended` counts the tasks destroyed, so that a spec sees that
+    /// abandoning the call stopped it.
+    static ResultTask<string> abandonable(TestWF* app, atomic<int>* ended) {
+        struct Ended {
+            atomic<int>& count;
+            ~Ended() {
+                ++count;
+            }
+        } onEnd{*ended};
+        for (int waits = 0; waits < 3000; ++waits)
+            co_await app->resumeAfter(chrono::milliseconds(10));
+        co_return "never abandoned";
+    }
+    /// The code `co_await` fails with when the page's function never answers within the delay of the call.
+    static ResultTask<string> unansweredByBrowser(TestWF::UI ui) {
+        string code = "answered";
+        try {
+            static_cast<void>(co_await ui.jsFunctionSender<int>("neverAnswers").timeout(chrono::milliseconds(50))());
+        } catch (const BridgeError& error) {
+            code = error.code();
+        }
+        co_return code;
+    }
     static ResultTask<string> deferredEcho(TestWF* app, string value, int delayMs) {
         co_await app->resumeAfter(chrono::milliseconds(delayMs));
         co_return "deferred:" + value;
@@ -509,6 +533,15 @@ private:
     void registerListCallbacks() {
         webFront->cppFunction("deepEcho", [](const vector<Nested<32>::type>& value) {
             return value;
+        });
+        webFront->cppFunction("abandonable", [this] {
+            return abandonable(webFront, &abandonedCalls);
+        });
+        webFront->cppFunction("abandonedCalls", [this] {
+            return abandonedCalls.load();
+        });
+        webFront->cppFunction("unansweredByBrowser", [](TestWF::UI ui) {
+            return unansweredByBrowser(ui);
         });
         webFront->cppFunction("deferredEcho", [this](string value, int delayMs) {
             return deferredEcho(webFront, std::move(value), delayMs);

@@ -52,6 +52,7 @@ enum class Command : uint8_t {
     callFunction,    // 1:Command  1:ParamsCount 2:Reserved  4:CallId  4:ParamsDataSize
     functionReturn,  // 1:Command  1:ParamsCount 2:Reserved  4:CallId  4:ParamsDataSize
     domBatch,        // version 1, uint32 little-endian batch id, bounded DOM operation stream
+    cancelCall,      // the header of a call with no parameter and no payload: the browser abandons the call of that CallId
 };
 
 enum class CodedType : uint8_t {

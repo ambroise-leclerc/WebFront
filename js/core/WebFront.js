@@ -10,6 +10,7 @@
         callFunction: 3,
         functionReturn: 4,
         domBatch: 5,
+        cancelCall: 6,
     });
 
     const TextCommand = Object.freeze({debugLog: 0, injectScript: 1});
@@ -193,6 +194,7 @@
         malformed: "webfront.malformed",
         disconnected: "webfront.disconnected",
         cancelled: "webfront.cancelled",
+        timeout: "webfront.timeout",
     });
     const reservedPrefix = "webfront.";
     // Calls and returns: command, count, two reserved bytes, a 32-bit call identifier and the size of the payload.
@@ -272,6 +274,10 @@
             /// `call(name, resolve, reject)` returns the pair that settles a call to C++ in its place, and its `jsCall(name)`
             /// is told each JavaScript function that C++ calls. Without one the bridge records nothing.
             this.probe = null;
+            /// The delay in milliseconds after which a call to C++ without its own `timeout` rejects; 0 waits for ever.
+            this.defaultTimeout = 0;
+            /// The highest identifier of an abandoned call: a late answer up to it is expected, and dropped.
+            this.highestAbandonedCallId = 0;
             /// Why `ready` was rejected, null otherwise.
             this.readyError = null;
             this.readySettled = false;
@@ -489,8 +495,11 @@
             requireBytes(message, 0, headerBytes, "function return header");
             const callId = message.getUint32(4, this.littleEndian);
             const pending = this.pendingCalls.get(callId);
-            if (!pending)
+            if (!pending) {
+                if (callId !== 0 && callId <= this.highestAbandonedCallId)
+                    return;  // the answer to a call that was abandoned meanwhile
                 throw new Error(`Function return has unknown call id ${callId}`);
+            }
             this.pendingCalls.delete(callId);
 
             // A decode failure has to settle the pending call rather than escape into the socket handler,
@@ -684,11 +693,13 @@
             return new WebFrontList(items);
         }
 
-        cppFunction(name) {
-            return (...args) => this.callCppFunction(name, args);
+        /// `options.signal` (an AbortSignal) abandons the calls made through the function, which reject with its reason;
+        /// `options.timeout` rejects them with `webfront.timeout` after that many milliseconds (0 never does).
+        cppFunction(name, options = {}) {
+            return (...args) => this.callCppFunction(name, args, options);
         }
 
-        callCppFunction(name, args) {
+        callCppFunction(name, args, {signal, timeout = this.defaultTimeout} = {}) {
             return new Promise((resolve, reject) => {
                 if (this.probe)
                     [resolve, reject] = this.probe.call(name, resolve, reject);
@@ -696,6 +707,10 @@
                 try {
                     if (this.state !== "linked")
                         throw bridgeError(BridgeCode.disconnected, "WebFront bridge is not connected");
+                    if (signal?.aborted)
+                        throw signal.reason;
+                    if (!(timeout >= 0 && timeout <= 0x7fffffff))
+                        throw new RangeError("A call timeout is a number of milliseconds from 0 to 2147483647");
                     const values = [name, ...args];
                     if (values.length > 255)
                         throw new RangeError("A function call cannot contain more than 255 top-level values");
@@ -711,14 +726,49 @@
                     let cursor = headerBytes;
                     for (const value of values)
                         cursor += this.encodeParameter(value, view, cursor);
-                    this.pendingCalls.set(callId, {resolve, reject, name});
+                    const pending = {resolve, reject, name};
+                    this.pendingCalls.set(callId, pending);
                     this.socket.send(buffer);
+                    if (signal || timeout > 0)
+                        this.boundCall(callId, pending, signal, timeout);
                 } catch (error) {
                     if (callId !== 0)
                         this.pendingCalls.delete(callId);
                     reject(error);
                 }
             });
+        }
+
+        /// Abandons a sent call when its signal aborts or its delay passes, whichever comes before its answer.
+        boundCall(callId, pending, signal, timeout) {
+            const {resolve, reject} = pending;
+            let timer;
+            const release = () => {
+                clearTimeout(timer);
+                signal?.removeEventListener("abort", aborted);
+            };
+            const abandon = reason => {
+                if (this.pendingCalls.get(callId) !== pending)
+                    return;
+                this.pendingCalls.delete(callId);
+                this.highestAbandonedCallId = Math.max(this.highestAbandonedCallId, callId);
+                this.sendCancel(callId);
+                pending.reject(reason);
+            };
+            const aborted = () => abandon(signal.reason);
+            pending.resolve = value => { release(); resolve(value); };
+            pending.reject = error => { release(); reject(error); };
+            signal?.addEventListener("abort", aborted, {once: true});
+            if (timeout > 0)
+                timer = setTimeout(() => abandon(bridgeError(BridgeCode.timeout, `The call to ${pending.name} timed out after ${timeout} ms`)), timeout);
+        }
+
+        sendCancel(callId) {
+            const buffer = new ArrayBuffer(headerBytes);
+            const view = new DataView(buffer);
+            view.setUint8(0, Command.cancelCall);
+            view.setUint32(4, callId, this.littleEndian);
+            this.socket.send(buffer);
         }
 
         /// Refuses a message the C++ side would close the connection for: the header and the payload together.

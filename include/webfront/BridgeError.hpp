@@ -35,6 +35,8 @@ inline constexpr std::string_view malformed = "webfront.malformed";
 inline constexpr std::string_view disconnected = "webfront.disconnected";
 /// The work that was to answer the call was stopped: the browser left, the application is shutting down or a sender was cancelled.
 inline constexpr std::string_view cancelled = "webfront.cancelled";
+/// The call was not answered within its delay; the connection is still open.
+inline constexpr std::string_view timeout = "webfront.timeout";
 }  // namespace bridge_code
 
 /**

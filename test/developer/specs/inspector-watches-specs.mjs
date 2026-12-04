@@ -131,7 +131,7 @@ describe('The nodes and pages of a watch', () => {
     it('bound the text of a write in UTF-8 bytes, by C++ and by the page\'s own codec', () => {
         expect(utf8Bytes('é€')).toBe(5);
         expect(writeBound(readLimits(limits))).toBe(4096);
-        expect(writeBound(readLimits(limits), 2000)).toBe(2000 - 1343);
+        expect(writeBound(readLimits(limits), 2000)).toBe(2000 - 1347);
         expect(writeBound(null)).toBe(0);
     });
 });

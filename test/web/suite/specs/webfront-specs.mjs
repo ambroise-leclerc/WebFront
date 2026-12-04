@@ -517,6 +517,53 @@ describe('WebFront browser integration', () => {
         expect(order).toEqual(['deferred:50', 'deferred:150', 'deferred:300']);
     });
 
+    it('abandons a call when its signal aborts or its delay passes, and stops the C++ coroutine', async () => {
+        const ended = () => webFront.cppFunction('abandonedCalls')();
+        const before = await ended();
+        // The coroutine unwinds on the server context after the cancellation is read, not within it.
+        const endedReaches = async count => {
+            for (let waits = 0; waits < 300 && await ended() < count; ++waits)
+                await new Promise(resolve => setTimeout(resolve, 10));
+            expect(await ended()).toBe(count);
+        };
+        const controller = new AbortController();
+        const aborted = webFront.cppFunction('abandonable', {signal: controller.signal})().then(() => null, error => error);
+        await webFront.cppFunction('integerInCpp')(1);  // the call arrived: messages are processed in order
+        expect(await ended()).toBe(before);
+        controller.abort();
+        expect((await aborted).name).toBe('AbortError');
+        await endedReaches(before + 1);
+
+        const error = await webFront.cppFunction('abandonable', {timeout: 50})().then(() => null, failure => failure);
+        expect(error.code).toBe('webfront.timeout');
+        await endedReaches(before + 2);
+
+        await expectAsync(webFront.cppFunction('abandonable', {signal: controller.signal})())
+            .toBeRejectedWith(controller.signal.reason);
+        expect(await ended()).toBe(before + 2);  // an already aborted signal sends nothing
+    });
+
+    it('fails a typed C++ call that the page does not answer within its delay, without disconnecting', async () => {
+        let release;
+        window.neverAnswers = () => new Promise(resolve => { release = resolve; });
+        try {
+            await expectAsync(webFront.cppFunction('unansweredByBrowser')()).toBeResolvedTo('webfront.timeout');
+            release(1);  // the late answer is dropped
+            await expectAsync(webFront.cppFunction('integerInCpp')(2)).toBeResolvedTo(2);
+        } finally {
+            delete window.neverAnswers;
+        }
+    });
+
+    it('drops the answer of a synchronous callback that was abandoned, and keeps calling', async () => {
+        const controller = new AbortController();
+        const echo = webFront.cppFunction('integerInCpp', {signal: controller.signal})(1);
+        controller.abort();
+        await expectAsync(echo).toBeRejected();
+        await expectAsync(webFront.cppFunction('deferredEcho')('after', 10)).toBeResolvedTo('deferred:after');
+        expect(webFront.pendingCalls.size).toBe(0);
+    });
+
     it('rejects a pending deferred call when its browser connection closes', async () => {
         const bridge = new WebFrontBridge();
         await bridge.ready;
