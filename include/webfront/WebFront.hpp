@@ -2297,22 +2297,33 @@ private:
     /// The producer of a stream, whose return ends it as the answer of the call.
     template <typename T>
     ResultTask<void> runStream(Stream<T> stream, std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId) {
-        const auto window    = stream.window;
-        const auto published = std::make_shared<bool>(false);
-        co_await stream.produce(StreamWriter<T>{[this, to, callId, window](T value) {
-                                                    return writeItem<T>(to, callId, std::move(value), window);
-                                                },
-                                                [this, to, callId, published](T value) {
-                                                    *published = true;
-                                                    return publishItem<T>(to, callId, std::move(value));
-                                                }});
-        // A value held back for the network would leave after the end: wait until the queue is empty.
+        // True while a published value may be held back for the network: it would leave after whatever is queued next.
+        const auto         published = std::make_shared<bool>(false);
+        const auto         window    = stream.window;
+        std::exception_ptr failure;
+        try {
+            co_await stream.produce(StreamWriter<T>{[this, to, callId, window, published](T value) {
+                                                        return writeItem<T>(to, callId, std::move(value), window, published);
+                                                    },
+                                                    [this, to, callId, published](T value) {
+                                                        *published = true;
+                                                        return publishItem<T>(to, callId, std::move(value));
+                                                    }});
+        } catch (...) {
+            failure = std::current_exception();
+        }
         if (*published)
-            co_await detail::WritesAtMost<WebLink<Net, Policy>>{to, 0};
+            co_await detail::WritesAtMost<WebLink<Net, Policy>>{to, 0};  // before the end or the failure of the call
+        if (failure)
+            std::rethrow_exception(failure);
     }
 
     template <typename T>
-    ResultTask<void> writeItem(std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId, T value, std::size_t window) {
+    ResultTask<void> writeItem(std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId, T value, std::size_t window, std::shared_ptr<bool> published) {
+        if (*published) {
+            co_await detail::WritesAtMost<WebLink<Net, Policy>>{to, 0};  // a held value goes before this one
+            *published = false;
+        }
         const auto token = co_await networking::ex::read_env(networking::ex::get_stop_token);
         if (token.stop_requested())
             co_await networking::ex::just_stopped();

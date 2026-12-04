@@ -562,3 +562,27 @@ const Scenario streamBackPressure{"A stream suspends its producer while the conn
                                       });
                                       Socket::deferWrites(false);
                                   }};
+
+const Scenario streamOrder{"Published values leave before the values written after them, and before the failure of their stream", {"deferred"}, [] {
+                               DeferredBrowser browser;
+                               browser.app.cppFunction("states", [] {
+                                   return Stream<std::string>{[](StreamWriter<std::string> out) -> ResultTask<void> {
+                                       co_await out.publish("state-one");
+                                       co_await out.publish("state-two");
+                                       co_await out.write("ordered-three");
+                                       co_await out.publish("state-four");
+                                       co_await out.publish("state-five");
+                                       throw BridgeError("stream:broken", "the failure comes last");
+                                   }};
+                               });
+                               browser.connect();
+                               Socket::deferWrites();
+                               browser.call("states", 3);
+                               for (int turns = 0; turns < 100 && Socket::completeDeferredWrites() != 0; ++turns) { }
+                               then("the page receives everything in the order the producer sent it", [&] {
+                                   require(Socket::wrote("state-two"));
+                                   require(Socket::writtenAt("state-two") < Socket::writtenAt("ordered-three"));
+                                   require(Socket::writtenAt("state-five") < Socket::writtenAt("stream:broken"));
+                               });
+                               Socket::deferWrites(false);
+                           }};

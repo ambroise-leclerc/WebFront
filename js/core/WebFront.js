@@ -772,7 +772,11 @@
                 const sent = (id, call) => { callId = id; pending = call; };
                 this.callCppFunction(name, args, {signal, timeout: 0, item, sent}).then(
                     value => finish(value === undefined ? {} : {error: bridgeError(BridgeCode.malformed, `${name} did not answer with a stream`)}),
-                    error => finish({error}));
+                    error => {
+                        if (signal?.aborted)
+                            values.length = 0;  // a stream given up: what was not read is dropped
+                        finish({error});
+                    });
             };
             return {
                 next: () => new Promise((resolve, reject) => {
