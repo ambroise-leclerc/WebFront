@@ -17,6 +17,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <typeindex>
 #include <vector>
 
 using namespace webfront::bdd;
@@ -94,6 +95,13 @@ const Scenario registryBindings{
                        "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
                        "}\n"
                        "\ndeclare const webFront: WebFrontBridge;\n"});
+        });
+        then("a structure that takes the name of a generated type is refused", [&] {
+            const auto taken = add(first, "app.taken", "(a: WebFrontCall) => Promise<void>");
+            taken->structures.push_back({"WebFrontCall", std::type_index(typeid(int)), "type WebFrontCall = [];\n"});
+            requireThrows<logic_error>([&] {
+                static_cast<void>(first.bindings());
+            });
         });
         then("a bitset is named apart, and takes its packed bytes alone", [&] {
             requireEqual(inspect::typescriptType<bitset<12>>(), string{"Uint8Array"});

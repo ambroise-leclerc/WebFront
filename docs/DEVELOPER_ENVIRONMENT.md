@@ -990,6 +990,9 @@ it sees, where the space's functions come before the application's:
 const space = webFront as unknown as WebFrontBridge<SpacePageFunctions<"/room/">>;
 ```
 
+A described structure cannot take a name that the file declares itself (`CppFunctions`, `SpaceFunctions`,
+`SpacePageFunctions`, or one starting with `WebFront`): `wf bindings` says so.
+
 Limits: parameters are named `a`, `b`...; the functions of [spaces](SPACES.md) are listed in `SpaceFunctions` only while
 their space exists, and the spaces of one family are merged; the JavaScript functions that C++ calls are not declared; the application answers only an admitted
 view (`isLocalClient()`), otherwise `wf check` says the file was not compared. The manifest key `"bindings"` needs

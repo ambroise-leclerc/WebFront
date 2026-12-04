@@ -612,6 +612,10 @@ public:
                     structures.push_back(structure);
         }
         detail::requireDistinctNames(structures);
+        for (const auto& structure : structures)
+            if (structure.name.starts_with("WebFront") || structure.name == "CppFunctions" || structure.name == "SpaceFunctions"
+                || structure.name == "SpacePageFunctions")
+                throw std::logic_error("A described structure cannot be named " + structure.name + ": wf bindings declares that name itself");
         std::ranges::sort(structures, {}, &StructureDeclaration::name);
 
         std::string text = "// Written by `wf bindings` from the C++ functions the application registers. Do not edit.\n";
