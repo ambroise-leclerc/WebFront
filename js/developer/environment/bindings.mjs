@@ -15,6 +15,8 @@ async function written(bridge, path) {
     }
 }
 
+export const hasBindings = async (bridge, manifest) => await written(bridge, bindingsPath(manifest)) !== null;
+
 /** Writes the declarations; a file that already has this text is left untouched. */
 export async function writeBindings(bridge, manifest, signal) {
     const path = bindingsPath(manifest), text = await declarations(bridge);

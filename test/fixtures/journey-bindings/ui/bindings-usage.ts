@@ -8,4 +8,9 @@ export async function use(): Promise<void> {
     // @ts-expect-error the function returns nothing
     const answer: string = await webFront.cppFunction('wf.progress')('done');
     void answer;
+    // webFront.list() is not an array, and is what a list argument takes.
+    const names: WebFrontInput<string[]> = webFront.list(['a']);
+    // @ts-expect-error the wrapper has no array operations
+    void webFront.list(['a']).length;
+    void names;
 }

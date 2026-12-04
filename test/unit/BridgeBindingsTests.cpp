@@ -16,12 +16,24 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace webfront::bdd;
 
 using namespace std;
 using namespace webfront;
 using bridge_fixture::Point;
+
+struct TreeNode {
+    int                   value{};
+    std::vector<TreeNode> children;
+};
+
+template <>
+struct webfront::bridge::Struct<TreeNode> {
+    static constexpr std::string_view name   = "TreeNode";
+    static constexpr auto             fields = std::tuple{field("value", &TreeNode::value), field("children", &TreeNode::children)};
+};
 
 namespace {
 /// A function as the application registers one, kept while the returned record lives.
@@ -35,6 +47,13 @@ auto add(inspect::FunctionRegistry& registry, string name, string signature, str
 }
 }  // namespace
 
+const Scenario recursiveStructure{"A structure that holds itself is declared once", [] {
+                                      then("the walk of its members ends", [&] {
+                                          requireEqual(inspect::typescriptDeclaration<TreeNode>(),
+                                                       string{"export type TreeNode = [value: number, children: TreeNode[]];\n"});
+                                      });
+                                  }};
+
 const Scenario registryBindings{
     "The declarations of the page are written from the registry of C++ functions",
     [] {
@@ -45,19 +64,29 @@ const Scenario registryBindings{
         const auto                greet2 = add(second, "app.greet", "(a: string) => Promise<string>");
         const auto                move2  = add<Point>(second, "app.move", "(a: Point) => Promise<void>");
         then("names are sorted, structures declared, and WebFront's own functions left out", [&] {
-            requireEqual(first.bindings(),
-                         string{"// Written by `wf bindings` from the C++ functions the application registers. Do not edit.\n"
-                                "\ntype Point = [x: number, y: number];\n"
-                                "\ninterface CppFunctions {\n"
-                                "    \"app.greet\": (a: string) => Promise<string>;\n"
-                                "    \"app.move\": (a: Point) => Promise<void>;\n"
-                                "}\n"
-                                "\ninterface WebFrontBridge {\n"
-                                "    readonly ready: Promise<void>;\n"
-                                "    cppFunction<K extends keyof CppFunctions>(name: K): CppFunctions[K];\n"
-                                "    list<T>(items: T[]): T[];\n"
-                                "}\n"
-                                "\ndeclare const webFront: WebFrontBridge;\n"});
+            requireEqual(
+                first.bindings(),
+                string{"// Written by `wf bindings` from the C++ functions the application registers. Do not edit.\n"
+                       "\ntype Point = [x: number, y: number];\n"
+                       "\ninterface CppFunctions {\n"
+                       "    \"app.greet\": (a: string) => Promise<string>;\n"
+                       "    \"app.move\": (a: Point) => Promise<void>;\n"
+                       "}\n"
+
+                       "\ninterface WebFrontList<T> {\n"
+                       "    readonly webFrontItems: T;\n"
+                       "}\n"
+                       "\ntype WebFrontInput<T> = T extends ArrayBufferView ? T\n"
+                       "    : T extends readonly unknown[]\n"
+                       "        ? { [K in keyof T]: WebFrontInput<T[K]> } | (number extends T[\"length\"] ? WebFrontList<WebFrontInput<T[number]>> : never)\n"
+                       "        : T;\n"
+                       "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n"
+                       "\ninterface WebFrontBridge {\n"
+                       "    readonly ready: Promise<void>;\n"
+                       "    cppFunction<K extends keyof CppFunctions>(name: K): WebFrontCall<CppFunctions[K]>;\n"
+                       "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
+                       "}\n"
+                       "\ndeclare const webFront: WebFrontBridge;\n"});
         });
         then("the order of registration does not change them", [&] {
             requireEqual(second.bindings(), first.bindings());

@@ -23,7 +23,7 @@ import {createWorkspace, isManaged, layoutState, State} from './workspace.mjs';
 import {prepareInspectors} from './inspector-host.mjs';
 import {interfaceTarget} from './inspector-bridge.mjs';
 import {connectAutomation as connectAgent, clipText, automationHelp, onAutomationNotice} from './automation.mjs';
-import {writeBindings, checkBindings} from './bindings.mjs';
+import {writeBindings, checkBindings, hasBindings, bindingsPath} from './bindings.mjs';
 import {ls, cat, tree, mounts, fileCommandHelp, withheld, withheldReason} from './files.mjs';
 import {dependencyTree, why as whyInstalled, info as packageInfo} from './dependencies.mjs';
 
@@ -215,10 +215,12 @@ async function check(args, {bridge, signal, write = () => {}, createWorker = che
     const {timeout} = parseCheckOptions(args);
     const project = await loadManifest(bridge);
     const bindingsNotice = await checkBindings(bridge, project.manifest);
+    // The declarations of the C++ functions belong to the program even where tsconfig.json or the entries miss them.
+    const declarations = await hasBindings(bridge, project.manifest) ? [bindingsPath(project.manifest)] : [];
     const [typescript] = typescriptPackage(project.lock);
     const host = checkHost(bridge);
     const outcome = await runWorker({createWorker, host, signal, timeout: secondsLeft(runDeadline(timeout, deadline)), write,
-        message: {lock: project.lock, typescript, entries: Object.values(project.manifest.entries ?? {}), bounds: snapshotBounds}});
+        message: {lock: project.lock, typescript, entries: Object.values(project.manifest.entries ?? {}), declarations, bounds: snapshotBounds}});
     await host.stop();
     onDiagnostics?.(outcome.diagnostics ?? []);
     return syncNotice(project) + bindingsNotice + runResult('Type check', outcome, host.publications);

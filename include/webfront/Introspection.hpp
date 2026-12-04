@@ -197,14 +197,18 @@ void declareStructures(std::vector<StructureDeclaration>& declared) {
         for (const auto& known : declared)
             if (known.type == type)
                 return;
-        std::vector<StructureDeclaration> held;
-        std::string                       fields, bounds;
+        // Marked before its members, which may hold the structure again (a node and its children); written after them.
+        declared.push_back({name, type, {}});
+        std::string fields, bounds;
         bridge::forEachMember<U>([&](const auto& member) {
             using Value = std::remove_cvref_t<decltype(std::declval<U&>().*(member.pointer))>;
             declareStructures<Value>(declared);
             fields += (fields.empty() ? "" : ", ") + std::string(member.name) + ": " + typescriptName<Value>();
             if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
                 bounds += (bounds.empty() ? "" : "; ") + std::string(member.name) + ": " + std::format("{} to {}", member.min, member.max);
+        });
+        std::erase_if(declared, [&](const auto& known) {
+            return known.type == type;
         });
         declared.push_back({name, type, (bounds.empty() ? std::string{} : "/** " + bounds + " */\n") + "type " + name + " = [" + fields + "];\n"});
     } else if constexpr (msg::is_variant_v<U>) {
@@ -605,12 +609,21 @@ public:
         writeTable("CppFunctions", functions);
         if (!spaces.empty())
             writeTable("SpaceFunctions", spaces);
+        // What webFront.list() returns is not an array: an argument that is a list takes it, or a plain short array.
+        text += "\ninterface WebFrontList<T> {\n"
+                "    readonly webFrontItems: T;\n"
+                "}\n"
+                "\ntype WebFrontInput<T> = T extends ArrayBufferView ? T\n"
+                "    : T extends readonly unknown[]\n"
+                "        ? { [K in keyof T]: WebFrontInput<T[K]> } | (number extends T[\"length\"] ? WebFrontList<WebFrontInput<T[number]>> : never)\n"
+                "        : T;\n"
+                "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n";
         text += "\ninterface WebFrontBridge {\n"
                 "    readonly ready: Promise<void>;\n"
-                "    cppFunction<K extends keyof CppFunctions>(name: K): CppFunctions[K];\n";
+                "    cppFunction<K extends keyof CppFunctions>(name: K): WebFrontCall<CppFunctions[K]>;\n";
         if (!spaces.empty())
-            text += "    cppFunction<K extends keyof SpaceFunctions>(name: K): SpaceFunctions[K];\n";
-        text += "    list<T>(items: T[]): T[];\n"
+            text += "    cppFunction<K extends keyof SpaceFunctions>(name: K): WebFrontCall<SpaceFunctions[K]>;\n";
+        text += "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
                 "}\n"
                 "\ndeclare const webFront: WebFrontBridge;\n";
         return text;
