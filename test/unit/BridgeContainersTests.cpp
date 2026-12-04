@@ -382,6 +382,13 @@ const Scenario optionalsVariants{"Optionals, variants and expected values cross 
                                              requireThrows<runtime_error>([&] {
                                                  (read<Value>(tupleOf({wire(-1.0), wire(1.0)})));
                                              });
+                                             // A fraction is not truncated into the alternative before it.
+                                             requireThrows<runtime_error>([&] {
+                                                 (read<Value>(tupleOf({wire(1.9), wire(1.0)})));
+                                             });
+                                             requireThrows<runtime_error>([&] {
+                                                 (read<Value>(tupleOf({wire(true), wire(1.0)})));
+                                             });
                                              requireThrows<runtime_error>([&] {
                                                  (read<Value>(tupleOf({wire(2.0), wire(1.0)})));
                                              });

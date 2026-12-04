@@ -1322,10 +1322,12 @@ private:
     template <typename... Alternative>
     static void decodeVariant(std::variant<Alternative...>& param, std::span<const std::byte>& data) {
         readPairHeader(data, "std::variant");
-        std::size_t index{};
-        decodeParameter(index, data);
-        if (index >= sizeof...(Alternative))
+        // The index is a whole number: a fraction is refused, never truncated into another alternative.
+        double position{};
+        decodeParameter(position, data);
+        if (!(position >= 0) || position >= static_cast<double>(sizeof...(Alternative)) || std::trunc(position) != position)
             throw std::runtime_error("The index of a std::variant alternative is out of range");
+        const auto index = static_cast<std::size_t>(position);
         [&]<std::size_t... I>(std::index_sequence<I...>) {
             static_cast<void>(((I == index ? (decodeAlternative<I>(param, data), true) : false) || ...));
         }(std::index_sequence_for<Alternative...>{});
