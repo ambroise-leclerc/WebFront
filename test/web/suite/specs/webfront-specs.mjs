@@ -564,6 +564,34 @@ describe('WebFront browser integration', () => {
         expect(webFront.pendingCalls.size).toBe(0);
     });
 
+    it('abandons a call whose signal aborts while its arguments are encoded', async () => {
+        const controller = new AbortController();
+        const argument = [1];
+        Object.defineProperty(argument, 0, {get: () => { controller.abort(); return 1; }, enumerable: true});
+        const answer = webFront.cppFunction('integerInCpp', {signal: controller.signal})(argument);
+        await expectAsync(answer).toBeRejectedWith(controller.signal.reason);
+        expect(webFront.pendingCalls.size).toBe(0);
+    });
+
+    it('keeps calling after more than 65536 abandoned calls, whose identifiers it does not give again', async () => {
+        const bridge = new WebFrontBridge();
+        await bridge.ready;
+        try {
+            const send = bridge.socket.send;
+            bridge.socket.send = () => {};  // C++ never receives them, so none is ever answered
+            const echo = bridge.cppFunction('integerInCpp', {timeout: 1});
+            const calls = Array.from({length: 70000}, () => echo(1).then(() => false, () => true));
+            expect((await Promise.all(calls)).every(Boolean)).toBeTrue();
+            bridge.socket.send = send;
+            expect(bridge.abandonedCallIds.size).toBe(70000);
+            bridge.nextCallId = 1;  // as after the counter wrapped
+            await expectAsync(bridge.cppFunction('integerInCpp')(3)).toBeResolvedTo(3);
+            expect(bridge.nextCallId).toBeGreaterThan(70001);
+        } finally {
+            bridge.socket.close();
+        }
+    });
+
     it('rejects an abandoned call even when its connection is already closing', async () => {
         const bridge = new WebFrontBridge();
         await bridge.ready;

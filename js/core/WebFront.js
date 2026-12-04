@@ -276,8 +276,9 @@
             this.probe = null;
             /// The delay in milliseconds after which a call to C++ without its own `timeout` rejects; 0 waits for ever.
             this.defaultTimeout = 0;
-            /// The highest identifier of an abandoned call: a late answer up to it is expected, and dropped.
-            this.highestAbandonedCallId = 0;
+            /// The identifiers of abandoned calls that C++ has not answered: its work may still run, so they are not given to
+            /// another call. A late answer is dropped and frees its identifier.
+            this.abandonedCallIds = new Set();
             /// Why `ready` was rejected, null otherwise.
             this.readyError = null;
             this.readySettled = false;
@@ -496,7 +497,7 @@
             const callId = message.getUint32(4, this.littleEndian);
             const pending = this.pendingCalls.get(callId);
             if (!pending) {
-                if (callId !== 0 && callId <= this.highestAbandonedCallId)
+                if (this.abandonedCallIds.delete(callId))
                     return;  // the answer to a call that was abandoned meanwhile
                 throw new Error(`Function return has unknown call id ${callId}`);
             }
@@ -751,7 +752,7 @@
                 if (this.pendingCalls.get(callId) !== pending)
                     return;
                 this.pendingCalls.delete(callId);
-                this.highestAbandonedCallId = Math.max(this.highestAbandonedCallId, callId);
+                this.abandonedCallIds.add(callId);
                 // Settled first: a socket that is closing must not leave the Promise pending because nothing can be sent.
                 pending.reject(reason, outcome);  // an inspector tells an expired call from a cancelled one
                 this.sendCancel(callId);
@@ -762,6 +763,8 @@
             signal?.addEventListener("abort", aborted, {once: true});
             if (timeout > 0)
                 timer = setTimeout(() => abandon(bridgeError(BridgeCode.timeout, `The call to ${pending.name} timed out after ${timeout} ms`), "expired"), timeout);
+            if (signal?.aborted)
+                aborted();  // aborted while the arguments were encoded, before the listener was there
         }
 
         /// Best effort: a connection that is closing stops the C++ work by itself.
@@ -785,7 +788,7 @@
             for (let attempts = 0; attempts < lastCallId; ++attempts) {
                 const candidate = this.nextCallId;
                 this.nextCallId = this.nextCallId === lastCallId ? 1 : this.nextCallId + 1;
-                if (!this.pendingCalls.has(candidate))
+                if (!this.pendingCalls.has(candidate) && !this.abandonedCallIds.has(candidate))
                     return candidate;
             }
             throw new Error("Too many outstanding WebFront calls");
