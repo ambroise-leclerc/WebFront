@@ -459,7 +459,7 @@ describe('WebFront browser integration', () => {
         const sent = [];
         const send = webFront.socket.send.bind(webFront.socket);
         webFront.socket.send = buffer => { sent.push(new Uint8Array(buffer.slice(0))); };
-        const text = bytes => new TextDecoder().decode(bytes.subarray(10));
+        const text = bytes => new TextDecoder().decode(bytes.subarray(14));
         try {
             const hostileCode = Object.defineProperty(new Error('visible'), 'code', {get() { throw new Error('getter'); }});
             const hostileMessage = Object.defineProperty(new Error('x'), 'message', {get() { throw new Error('getter'); }});

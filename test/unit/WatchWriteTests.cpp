@@ -501,7 +501,8 @@ const Scenario watchMutators{
             requireEqual(text, std::string(253, 'm') + "\xE2\x80\xA6");  // back to a whole character, then the ellipsis
             require(std::get<0>(answer) != revisionOf(page));
             requireEqual(values[1], 2);
-            const auto bytes = 8 + 2 + 9 + inspect::detail::stringBytes(std::get<1>(answer).size()) + inspect::detail::stringBytes(text.size());
+            const auto bytes = inspect::messageHeaderBytes + 2 + 9 + inspect::detail::stringBytes(std::get<1>(answer).size())
+                               + inspect::detail::stringBytes(text.size());
             require(bytes <= inspect::minPageBytes);
             // The revision was received: the next call is not a resynchronization.
             require(!resyncOf(bench.changes(id, std::get<0>(answer))));

@@ -975,7 +975,7 @@ const Scenario callbackFailure{"A callback failure is sent with its code", [] {
                                                throw BridgeError("quota", std::string(1000, 'x'));
                                            });
                                            require(code == "quota");
-                                           require(message == std::string(64 - 8 - 2 - 5 - 2, 'x'));
+                                           require(message == std::string(64 - 12 - 2 - 5 - 2, 'x'));
                                        });
                                        then("a multi-byte character is never cut in two", [&] {
                                            std::string text;
@@ -984,8 +984,8 @@ const Scenario callbackFailure{"A callback failure is sent with its code", [] {
                                            const auto message = sentException<SmallPolicy>([text] {
                                                                     throw BridgeError("quota", text);
                                                                 }).second;
-                                           require(message.size() == 46);  // 47 bytes fit, the 24th character would need the 48th
-                                           require(message == text.substr(0, 46));
+                                           require(message.size() == 42);  // 43 bytes fit, the 22nd character would need the 44th
+                                           require(message == text.substr(0, 42));
                                        });
                                    });
                                    given("a callback whose argument cannot be decoded", [&] {

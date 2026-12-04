@@ -307,9 +307,12 @@ const Scenario typedBrowserSendersCan{"Typed browser senders can be awaited in a
                                           });
                                       }};
 
+/// The last identifier of the registries below: small enough to wrap them.
+constexpr msg::CallId testLastId = 1000;
+
 const Scenario cancelledCorrelation{"Cancelled correlation IDs cannot be reused before a late reply", [] {
                                         given("a registry with one cancelled call", [&] {
-                                            webfront::detail::PendingCalls<CorrelationPolicy> calls;
+                                            webfront::detail::PendingCalls<CorrelationPolicy> calls{testLastId};
                                             auto                                              retained = std::make_shared<int>(42);
                                             std::weak_ptr<int>                                released = retained;
                                             const auto cancelled = calls.add({[retained](const auto&) { }, [retained](auto) { }});
@@ -317,7 +320,7 @@ const Scenario cancelledCorrelation{"Cancelled correlation IDs cannot be reused 
                                             calls.cancel(cancelled);
                                             check(released.expired());
                                             when("the correlation counter wraps", [&] {
-                                                for (std::size_t i = 1; i < std::numeric_limits<msg::CallId>::max(); ++i) {
+                                                for (std::size_t i = 1; i < testLastId; ++i) {
                                                     const auto id = calls.add({[](const auto&) { }, [](auto) { }});
                                                     require(id != cancelled);
                                                     msg::FunctionReturn<CorrelationPolicy> result;
@@ -422,8 +425,8 @@ const Scenario browserSenders{"Browser senders reject inconsistent return envelo
 
 const Scenario correlationExhaustion{"Correlation exhaustion fails until an outstanding reply releases an ID", [] {
                                          given("a registry with every ID reserved by an unanswered cancelled call", [&] {
-                                             webfront::detail::PendingCalls<CorrelationPolicy> calls;
-                                             for (std::size_t i = 0; i < std::numeric_limits<msg::CallId>::max(); ++i) {
+                                             webfront::detail::PendingCalls<CorrelationPolicy> calls{testLastId};
+                                             for (std::size_t i = 0; i < testLastId; ++i) {
                                                  const auto id = calls.add({});
                                                  calls.cancel(id);
                                              }
@@ -469,14 +472,14 @@ const Scenario senderReports{
 
 const Scenario obsoleteRegistration{"An obsolete registration cannot cancel a replacement with the same wire ID", [] {
                                         given("a completed call whose operation is still delivering an error", [&] {
-                                            webfront::detail::PendingCalls<CorrelationPolicy> calls;
+                                            webfront::detail::PendingCalls<CorrelationPolicy> calls{testLastId};
                                             int                                               originalOwner{};
                                             int                                               replacementOwner{};
                                             const auto old = calls.add({.complete = [](const auto&) { }, .reject = {}, .owner = &originalOwner});
                                             msg::FunctionReturn<CorrelationPolicy> result;
                                             result.setCallId(old);
                                             require(calls.complete(result));
-                                            for (std::size_t i = 1; i < std::numeric_limits<msg::CallId>::max(); ++i) {
+                                            for (std::size_t i = 1; i < testLastId; ++i) {
                                                 result.setCallId(calls.add({}));
                                                 require(calls.complete(result));
                                             }

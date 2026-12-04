@@ -66,7 +66,7 @@ export const utf8Bytes = text => new TextEncoder().encode(text).length;
  * arguments of the request are at their largest (ADR-027, "Budget d'une requête"). `maxMessageBytes` is the codec's bound.
  */
 export function writeBound(limits, maxMessageBytes = Infinity) {
-    const overhead = 8 + 26 + 9 + 9 + 1027 + 259 + 5;
+    const overhead = 12 + 26 + 9 + 9 + 1027 + 259 + 5;
     return Math.max(0, Math.min(limits?.maxWriteTextBytes ?? 0, maxMessageBytes - overhead));
 }
 

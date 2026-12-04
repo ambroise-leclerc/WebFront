@@ -195,6 +195,9 @@
         cancelled: "webfront.cancelled",
     });
     const reservedPrefix = "webfront.";
+    // Calls and returns: command, count, two reserved bytes, a 32-bit call identifier and the size of the payload.
+    const headerBytes = 12;
+    const lastCallId = 0xffffffff;
     const validCode = /^[A-Za-z0-9._:-]{1,64}$/;
 
     /// The errors that WebFront made, or received from C++ with their code: only they may carry a reserved code to the other side.
@@ -423,14 +426,14 @@
         }
 
         callJsFunction(message) {
-            requireBytes(message, 0, 8, "function call header");
+            requireBytes(message, 0, headerBytes, "function call header");
             const count = message.getUint8(1);
-            const callId = message.getUint16(2, this.littleEndian);
+            const callId = message.getUint32(4, this.littleEndian);
             if (count === 0)
                 throw new Error("Function call has no function name");
-            const payloadSize = message.getUint32(4, this.littleEndian);
-            requireBytes(message, 8, payloadSize, "function call payload");
-            const payload = new DataView(message.buffer, message.byteOffset + 8, payloadSize);
+            const payloadSize = message.getUint32(8, this.littleEndian);
+            requireBytes(message, headerBytes, payloadSize, "function call payload");
+            const payload = new DataView(message.buffer, message.byteOffset + headerBytes, payloadSize);
             const [names, nameBytes] = this.decodeParameters(1, payload);
             const [parameters, parameterBytes] = this.decodeParameters(count - 1, payload, nameBytes);
             if (nameBytes + parameterBytes !== payloadSize)
@@ -483,8 +486,8 @@
         }
 
         handleFunctionReturn(message) {
-            requireBytes(message, 0, 8, "function return header");
-            const callId = message.getUint16(2, this.littleEndian);
+            requireBytes(message, 0, headerBytes, "function return header");
+            const callId = message.getUint32(4, this.littleEndian);
             const pending = this.pendingCalls.get(callId);
             if (!pending)
                 throw new Error(`Function return has unknown call id ${callId}`);
@@ -506,9 +509,9 @@
         /// Settles a pending call with the value, the exception or the absence of value that a return message carries.
         settleReturn(pending, message) {
             const count = message.getUint8(1);
-            const payloadSize = message.getUint32(4, this.littleEndian);
-            requireBytes(message, 8, payloadSize, "function return payload");
-            const payload = new DataView(message.buffer, message.byteOffset + 8, payloadSize);
+            const payloadSize = message.getUint32(8, this.littleEndian);
+            requireBytes(message, headerBytes, payloadSize, "function return payload");
+            const payload = new DataView(message.buffer, message.byteOffset + headerBytes, payloadSize);
 
             if (this.carriesException(count, payloadSize, payload)) {
                 pending.reject(this.singleValue(payload, payloadSize, "Exception"));
@@ -698,14 +701,14 @@
                         throw new RangeError("A function call cannot contain more than 255 top-level values");
                     const payloadSize = values.reduce((size, value) => size + this.parameterSize(value), 0);
                     this.checkMessageSize(payloadSize);
-                    const buffer = new ArrayBuffer(8 + payloadSize);
+                    const buffer = new ArrayBuffer(headerBytes + payloadSize);
                     const view = new DataView(buffer);
                     callId = this.allocateCallId();
                     view.setUint8(0, Command.callFunction);
                     view.setUint8(1, values.length);
-                    view.setUint16(2, callId, this.littleEndian);
-                    view.setUint32(4, payloadSize, this.littleEndian);
-                    let cursor = 8;
+                    view.setUint32(4, callId, this.littleEndian);
+                    view.setUint32(8, payloadSize, this.littleEndian);
+                    let cursor = headerBytes;
                     for (const value of values)
                         cursor += this.encodeParameter(value, view, cursor);
                     this.pendingCalls.set(callId, {resolve, reject, name});
@@ -718,16 +721,16 @@
             });
         }
 
-        /// Refuses a message the C++ side would close the connection for: the 8-byte header and the payload together.
+        /// Refuses a message the C++ side would close the connection for: the header and the payload together.
         checkMessageSize(payloadSize) {
-            if (8 + payloadSize > this.maxMessageBytes)
-                throw new RangeError(`WebFront message of ${8 + payloadSize} bytes exceeds the maximum of ${this.maxMessageBytes} bytes`);
+            if (headerBytes + payloadSize > this.maxMessageBytes)
+                throw new RangeError(`WebFront message of ${headerBytes + payloadSize} bytes exceeds the maximum of ${this.maxMessageBytes} bytes`);
         }
 
         allocateCallId() {
-            for (let attempts = 0; attempts < 0xffff; ++attempts) {
+            for (let attempts = 0; attempts < lastCallId; ++attempts) {
                 const candidate = this.nextCallId;
-                this.nextCallId = this.nextCallId === 0xffff ? 1 : this.nextCallId + 1;
+                this.nextCallId = this.nextCallId === lastCallId ? 1 : this.nextCallId + 1;
                 if (!this.pendingCalls.has(candidate))
                     return candidate;
             }
@@ -738,13 +741,13 @@
             const values = value === undefined ? [] : [value];
             const payloadSize = values.reduce((size, item) => size + this.parameterSize(item), 0);
             this.checkMessageSize(payloadSize);
-            const buffer = new ArrayBuffer(8 + payloadSize);
+            const buffer = new ArrayBuffer(headerBytes + payloadSize);
             const view = new DataView(buffer);
             view.setUint8(0, Command.functionReturn);
             view.setUint8(1, values.length);
-            view.setUint16(2, callId, this.littleEndian);
-            view.setUint32(4, payloadSize, this.littleEndian);
-            let cursor = 8;
+            view.setUint32(4, callId, this.littleEndian);
+            view.setUint32(8, payloadSize, this.littleEndian);
+            let cursor = headerBytes;
             for (const item of values)
                 cursor += this.encodeParameter(item, view, cursor);
             this.socket.send(buffer);
@@ -755,24 +758,24 @@
             const message = exceptionText(error);
             const code = new TextEncoder().encode(exceptionCode(error));
             const whole = new TextEncoder().encode(message);
-            // A message longer than the 16-bit length, or than what the maximum message size leaves after the 8-byte header, the
+            // A message longer than the 16-bit length, or than what the maximum message size leaves after the header, the
             // code and the two sizes, is cut before the first UTF-8 character that would not fit whole.
-            const room = Math.max(0, this.maxMessageBytes - 12 - code.length);
+            const room = Math.max(0, this.maxMessageBytes - headerBytes - 4 - code.length);
             let cut = Math.min(whole.length, 65535, room);
             while (cut > 0 && cut < whole.length && (whole[cut] & 0xc0) === 0x80)
                 --cut;
             const bytes = whole.subarray(0, cut);
-            const buffer = new ArrayBuffer(12 + code.length + bytes.length);
+            const buffer = new ArrayBuffer(headerBytes + 4 + code.length + bytes.length);
             const view = new DataView(buffer);
             view.setUint8(0, Command.functionReturn);
             view.setUint8(1, 1);
-            view.setUint16(2, callId, this.littleEndian);
-            view.setUint32(4, 4 + code.length + bytes.length, this.littleEndian);
-            view.setUint8(8, ParamType.exception);
-            view.setUint8(9, code.length);
-            new Uint8Array(buffer, 10).set(code);
-            view.setUint16(10 + code.length, bytes.length, this.littleEndian);
-            new Uint8Array(buffer, 12 + code.length).set(bytes);
+            view.setUint32(4, callId, this.littleEndian);
+            view.setUint32(8, 4 + code.length + bytes.length, this.littleEndian);
+            view.setUint8(headerBytes, ParamType.exception);
+            view.setUint8(headerBytes + 1, code.length);
+            new Uint8Array(buffer, headerBytes + 2).set(code);
+            view.setUint16(headerBytes + 2 + code.length, bytes.length, this.littleEndian);
+            new Uint8Array(buffer, headerBytes + 4 + code.length).set(bytes);
             this.socket.send(buffer);
         }
 

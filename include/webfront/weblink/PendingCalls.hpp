@@ -89,11 +89,14 @@ public:
         const void*                                             owner{};
     };
 
+    /// Identifiers are given from 1 to `last`, then again from 1. A smaller `last` lets a test reach the wrap.
+    explicit PendingCalls(msg::CallId last = std::numeric_limits<msg::CallId>::max()) noexcept : lastId(last) { }
+
     msg::CallId add(Call call) {
         std::lock_guard lock(mutex);
         if (closed)
             throw disconnectedError();
-        for (std::size_t attempts = 0; attempts < std::numeric_limits<msg::CallId>::max(); ++attempts) {
+        for (std::size_t attempts = 0; attempts < lastId; ++attempts) {
             const auto candidate = takeNextId();
             if (pending.contains(candidate))
                 continue;
@@ -104,7 +107,7 @@ public:
     }
 
     // Retain only the ID until the browser's late reply arrives. Reusing it earlier
-    // could complete a different call after the 16-bit correlation counter wraps.
+    // could complete a different call after the correlation counter wraps.
     void cancel(msg::CallId id, const void* owner = nullptr) {
         std::lock_guard lock(mutex);
         if (auto found = pending.find(id); found != pending.end() && found->second.owner == owner)
@@ -149,12 +152,12 @@ public:
 private:
     // The wire reserves zero for calls without a result, including at counter wrap.
     msg::CallId takeNextId() noexcept {
-        const auto candidate = nextCallId++;
-        if (nextCallId == 0)
-            nextCallId = 1;
+        const auto candidate = nextCallId;
+        nextCallId           = candidate == lastId ? 1 : candidate + 1;
         return candidate;
     }
 
+    const msg::CallId           lastId;
     mutable std::mutex          mutex;
     std::map<msg::CallId, Call> pending;
     msg::CallId                 nextCallId{1};

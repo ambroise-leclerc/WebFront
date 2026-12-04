@@ -321,14 +321,14 @@ describe('The environment', () => {
         socket.fire('open');
         socket.fire('message', {data: new Uint8Array([1, 0]).buffer});  // acknowledgement: little-endian
         await bridge.ready;
-        const acknowledge = frame => socket.fire('message', {data: new Uint8Array([4, 0, frame[2], frame[3], 0, 0, 0, 0]).buffer});
+        const acknowledge = frame => socket.fire('message', {data: new Uint8Array([4, 0, 0, 0, ...frame.subarray(4, 8), 0, 0, 0, 0]).buffer});
         return {bridge, socket, acknowledge};
     }
 
     // The command number of a webfront.commands.start frame: the number after the function name.
     const commandNumber = frame => {
         const view = new DataView(frame.buffer);
-        return view.getFloat64(8 + 2 + view.getUint8(9) + 1, true);
+        return view.getFloat64(12 + 2 + view.getUint8(13) + 1, true);
     };
 
     const settled = promise => Promise.race([promise.then(() => 'resolved', () => 'rejected'), new Promise(resolve => setTimeout(() => resolve('pending'), 20))]);

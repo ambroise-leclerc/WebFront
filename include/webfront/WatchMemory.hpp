@@ -32,14 +32,14 @@ namespace webfront::inspect::detail {
            + stringBytes(std::get<3>(node).size()) + 9 + 9;
 }
 /// The bytes of a page besides its nodes: the message header, the tuple and list headers, two numbers and a boolean.
-inline constexpr std::size_t pageOverheadBytes = 8 + 2 + 5 + 9 + 9 + 1;
+inline constexpr std::size_t pageOverheadBytes = messageHeaderBytes + 2 + 5 + 9 + 9 + 1;
 static_assert(pageOverheadBytes <= responseHeaderBytes);
 /// The bytes of a node whose every field is at its bound.
 inline constexpr std::size_t largestNodeBytes = 2 + (3 + maxPathBytes) + (2 + maxKindBytes) + 2 * (3 + maxTextBytes) + 9 + 9;
 static_assert(largestNodeBytes <= maxNodeBytes);
 static_assert(pageOverheadBytes + 2 * largestNodeBytes <= minPageBytes, "The smallest page holds a parent and one child");
 /// The answer of a write, at its largest: the header, a tuple, a number, the longest code and a message of 256 bytes.
-static_assert(8 + 2 + 9 + (2 + 64) + (3 + maxTextBytes) <= minPageBytes);
+static_assert(messageHeaderBytes + 2 + 9 + (2 + 64) + (3 + maxTextBytes) <= minPageBytes);
 
 [[nodiscard]] inline BridgeError refusal(std::string_view code, std::string_view message) {
     return webfront::detail::makeBridgeError(code, std::string(message));
