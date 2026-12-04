@@ -13,6 +13,7 @@
 #include <webfront/Introspection.hpp>
 #include <webfront/testing/Bdd.hpp>
 
+#include <bitset>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -88,10 +89,24 @@ const Scenario registryBindings{
                        "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n"
                        "\ninterface WebFrontBridge {\n"
                        "    readonly ready: Promise<void>;\n"
+                       "    readonly bound: Promise<void>;\n"
                        "    cppFunction<K extends keyof CppFunctions>(name: K): CppFunctions[K];\n"
                        "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
                        "}\n"
                        "\ndeclare const webFront: WebFrontBridge;\n"});
+        });
+        then("a bitset is named apart, and takes its packed bytes alone", [&] {
+            requireEqual(inspect::typescriptType<bitset<12>>(), string{"Uint8Array"});
+            string name;
+            {
+                const inspect::BitsetNaming naming;
+                name = inspect::typescriptType<bitset<12>>();
+            }
+            requireEqual(name, string{"WebFrontBitset"});
+            const auto flags = add(first, "app.flags", "(a: WebFrontBitset) => Promise<void>");
+            const auto text  = first.bindings();
+            require(text.find("interface WebFrontBitset extends Uint8Array {") != string::npos);
+            require(text.find("? typeof webFrontBitset extends keyof T ? Uint8Array : T | WebFrontList<number>") != string::npos);
         });
         then("the order of registration does not change them", [&] {
             requireEqual(second.bindings(), first.bindings());

@@ -1535,7 +1535,17 @@ private:
             else
                 result = inspect::typescriptType<R>();
             auto record = functionRegistry->prepare(functionName, inspect::typescriptSignature(parameters, result), caller, deferred, location, scope);
-            record->wholeSignature = inspect::typescriptWholeSignature(parameters, result);
+            // The declarations of the page name bitsets apart from containers of bytes.
+            const inspect::BitsetNaming naming;
+            std::vector<std::string> declared{inspect::typescriptType<Args>()...};
+            if (caller)
+                declared.erase(declared.begin());
+            std::string answered;
+            if constexpr (deferred)
+                answered = detail::DeferredTypescript<std::remove_cvref_t<R>>::name();
+            else
+                answered = inspect::typescriptType<R>();
+            record->wholeSignature = inspect::typescriptWholeSignature(declared, answered);
             (inspect::detail::declareStructures<Args>(record->structures), ...);
             if constexpr (deferred)
                 detail::DeferredTypescript<std::remove_cvref_t<R>>::declare(record->structures);

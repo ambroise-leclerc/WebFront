@@ -106,6 +106,9 @@ template <typename Element>
     return literal + '"';
 }
 
+/// Set while the types of the page's declarations are written: they tell a std::bitset from a container of bytes.
+inline thread_local bool namingBitsets = false;
+
 /// The members of a union, in parentheses when it is the element of an array.
 [[nodiscard]] inline std::string parenthesized(std::string type) {
     return type.find('|') == std::string::npos ? type : '(' + std::move(type) + ')';
@@ -138,7 +141,7 @@ template <typename T>
     else if constexpr (std::is_convertible_v<U, std::string_view>)
         return "string";
     else if constexpr (msg::is_bitset_v<U>)
-        return "Uint8Array";
+        return namingBitsets ? "WebFrontBitset" : "Uint8Array";
     else if constexpr (bridge::described<U>)
         return std::string{bridge::structName<U>()};
     else if constexpr (msg::is_optional_v<U>)
@@ -167,6 +170,22 @@ template <typename T>
         return "unknown";
 }
 }  // namespace detail
+
+/// While alive, on this thread, a std::bitset is written `WebFrontBitset`: what wf bindings declares.
+class BitsetNaming {
+public:
+    BitsetNaming() noexcept : previous(detail::namingBitsets) {
+        detail::namingBitsets = true;
+    }
+    BitsetNaming(const BitsetNaming&)            = delete;
+    BitsetNaming& operator=(const BitsetNaming&) = delete;
+    ~BitsetNaming() {
+        detail::namingBitsets = previous;
+    }
+
+private:
+    bool previous;
+};
 
 /**
  * The TypeScript type that JavaScript gives or receives for the C++ type T on the bridge: `boolean`, `number`, `string`,
@@ -610,18 +629,31 @@ public:
         writeTable("CppFunctions", functions);
         if (!spaces.empty())
             writeTable("SpaceFunctions", spaces);
-        // What webFront.list() returns is not an array: an argument that is a list takes it, or a plain short array. A list
-        // also takes a Set or a Map, named only when something is a list: a project need not know them otherwise.
-        const bool lists = text.find("[]") != std::string::npos;
-        text            += "\ndeclare const webFrontList: unique symbol;\n"
-                           "\ninterface WebFrontList<T> {\n"
-                           "    readonly [webFrontList]: T;\n"
-                           "}\n";
+        // What webFront.list() returns is not an array: an argument that is a list takes it, a plain short array, a Set,
+        // or a Map for entries. Each helper is named only when a signature needs it, so that a project need not know the
+        // library types of what it does not use. A std::bitset takes its packed Uint8Array and nothing else.
+        const bool lists   = text.find("[]") != std::string::npos;
+        const bool numbers = text.find("Array") != std::string::npos;
+        const bool bitsets = text.find("WebFrontBitset") != std::string::npos;
+        text              += "\ndeclare const webFrontList: unique symbol;\n"
+                             "\ninterface WebFrontList<T> {\n"
+                             "    readonly [webFrontList]: T;\n"
+                             "}\n";
+        if (bitsets)
+            text += "\ndeclare const webFrontBitset: unique symbol;\n"
+                    "\ninterface WebFrontBitset extends Uint8Array {\n"
+                    "    readonly [webFrontBitset]?: true;\n"
+                    "}\n";
         if (lists)
             text += "\ntype WebFrontEntries<E> = E extends readonly [infer K, infer V] ? ReadonlyMap<WebFrontInput<K>, WebFrontInput<V>> : never;\n";
         // The bridge encodes no lone bigint: the numbers of a list or of a plain array are numbers, for 64 bits too.
-        text += "\ntype WebFrontInput<T> = T extends ArrayBufferView\n"
-                "    ? T | WebFrontList<number> | readonly number[]\n"
+        text += "\ntype WebFrontInput<T> = T extends ArrayBufferView\n    ? ";
+        if (bitsets)
+            text += "typeof webFrontBitset extends keyof T ? Uint8Array : ";
+        text += "T | WebFrontList<number> | readonly number[]";
+        if (numbers || lists)
+            text += " | ReadonlySet<number>";
+        text += "\n"
                 "    : T extends readonly unknown[]\n"
                 "        ? { [K in keyof T]: WebFrontInput<T[K]> }\n"
                 "            | (number extends T[\"length\"]\n"
@@ -638,6 +670,7 @@ public:
         text                           += "\ninterface WebFrontBridge" + std::string(spaces.empty() ? "" : "<Functions = CppFunctions>") + " {\n";
         const std::string functionTable = spaces.empty() ? "CppFunctions" : "Functions";
         text                           += "    readonly ready: Promise<void>;\n"
+                                          "    readonly bound: Promise<void>;\n"
                                           "    cppFunction<K extends keyof "
                                           + functionTable + ">(name: K): " + functionTable
                                           + "[K];\n"
