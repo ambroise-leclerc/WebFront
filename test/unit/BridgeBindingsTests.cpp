@@ -69,21 +69,26 @@ const Scenario registryBindings{
                 string{"// Written by `wf bindings` from the C++ functions the application registers. Do not edit.\n"
                        "\ntype Point = [x: number, y: number];\n"
                        "\ninterface CppFunctions {\n"
-                       "    \"app.greet\": (a: string) => Promise<string>;\n"
-                       "    \"app.move\": (a: Point) => Promise<void>;\n"
+                       "    \"app.greet\": WebFrontCall<(a: string) => Promise<string>>;\n"
+                       "    \"app.move\": WebFrontCall<(a: Point) => Promise<void>>;\n"
                        "}\n"
 
+                       "\ndeclare const webFrontList: unique symbol;\n"
                        "\ninterface WebFrontList<T> {\n"
-                       "    readonly webFrontItems: T;\n"
+                       "    readonly [webFrontList]: T;\n"
                        "}\n"
+                       "\ntype WebFrontEntries<E> = E extends readonly [infer K, infer V] ? ReadonlyMap<WebFrontInput<K>, WebFrontInput<V>> : never;\n"
                        "\ntype WebFrontInput<T> = T extends ArrayBufferView ? T\n"
                        "    : T extends readonly unknown[]\n"
-                       "        ? { [K in keyof T]: WebFrontInput<T[K]> } | (number extends T[\"length\"] ? WebFrontList<WebFrontInput<T[number]>> : never)\n"
+                       "        ? { [K in keyof T]: WebFrontInput<T[K]> }\n"
+                       "            | (number extends T[\"length\"]\n"
+                       "                ? WebFrontList<WebFrontInput<T[number]>> | ReadonlySet<WebFrontInput<T[number]>> | WebFrontEntries<T[number]>\n"
+                       "                : never)\n"
                        "        : T;\n"
                        "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n"
                        "\ninterface WebFrontBridge {\n"
                        "    readonly ready: Promise<void>;\n"
-                       "    cppFunction<K extends keyof CppFunctions>(name: K): WebFrontCall<CppFunctions[K]>;\n"
+                       "    cppFunction<K extends keyof CppFunctions>(name: K): CppFunctions[K];\n"
                        "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
                        "}\n"
                        "\ndeclare const webFront: WebFrontBridge;\n"});
@@ -95,8 +100,10 @@ const Scenario registryBindings{
             const auto one  = add(first, "say \"hi\"", "() => Promise<void>", "/room/a/");
             const auto two  = add(first, "say \"hi\"", "(a: number) => Promise<void>", "/room/b/");
             const auto text = first.bindings();
-            require(text.find("interface SpaceFunctions {\n    \"say \\\"hi\\\"\": (() => Promise<void>) | ((a: number) => Promise<void>);\n}")
-                    != string::npos);
+            require(
+                text.find(
+                    "interface SpaceFunctions {\n    \"say \\\"hi\\\"\": WebFrontCall<() => Promise<void>> & WebFrontCall<(a: number) => Promise<void>>;\n}")
+                != string::npos);
             require(text.find("cppFunction<K extends keyof SpaceFunctions>") != string::npos);
         });
     }};

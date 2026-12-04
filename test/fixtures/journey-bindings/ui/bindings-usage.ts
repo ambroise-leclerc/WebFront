@@ -12,5 +12,14 @@ export async function use(): Promise<void> {
     const names: WebFrontInput<string[]> = webFront.list(['a']);
     // @ts-expect-error the wrapper has no array operations
     void webFront.list(['a']).length;
+    const unique: WebFrontInput<string[]> = new Set(['a']);
+    const entries: WebFrontInput<[string, number][]> = new Map([['a', 1]]);
+    // @ts-expect-error the brand of a list is not a property of the wrapper
+    void webFront.list(['a']).webFrontItems;
+    const either: WebFrontCall<(a: string) => Promise<void>> & WebFrontCall<(a: number) => Promise<void>> = async () => {};
+    void either('a');
+    void either(1);
     void names;
+    void unique;
+    void entries;
 }

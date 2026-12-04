@@ -599,9 +599,10 @@ public:
         const auto writeTable = [&text](std::string_view name, const auto& entries) {
             text += "\ninterface " + std::string(name) + " {\n";
             for (const auto& [function, signatures] : entries) {
+                // Spaces may register one name with several signatures: an intersection of functions is callable as each.
                 std::string type;
-                for (const auto& signature : signatures)  // spaces may register one name with several signatures
-                    type += (type.empty() ? "" : " | ") + (signatures.size() == 1 ? signature : "(" + signature + ")");
+                for (const auto& signature : signatures)
+                    type += (type.empty() ? "" : " & ") + ("WebFrontCall<" + signature + ">");
                 text += "    " + detail::quoted(function) + ": " + type + ";\n";
             }
             text += "}\n";
@@ -610,19 +611,24 @@ public:
         if (!spaces.empty())
             writeTable("SpaceFunctions", spaces);
         // What webFront.list() returns is not an array: an argument that is a list takes it, or a plain short array.
-        text += "\ninterface WebFrontList<T> {\n"
-                "    readonly webFrontItems: T;\n"
+        text += "\ndeclare const webFrontList: unique symbol;\n"
+                "\ninterface WebFrontList<T> {\n"
+                "    readonly [webFrontList]: T;\n"
                 "}\n"
+                "\ntype WebFrontEntries<E> = E extends readonly [infer K, infer V] ? ReadonlyMap<WebFrontInput<K>, WebFrontInput<V>> : never;\n"
                 "\ntype WebFrontInput<T> = T extends ArrayBufferView ? T\n"
                 "    : T extends readonly unknown[]\n"
-                "        ? { [K in keyof T]: WebFrontInput<T[K]> } | (number extends T[\"length\"] ? WebFrontList<WebFrontInput<T[number]>> : never)\n"
+                "        ? { [K in keyof T]: WebFrontInput<T[K]> }\n"
+                "            | (number extends T[\"length\"]\n"
+                "                ? WebFrontList<WebFrontInput<T[number]>> | ReadonlySet<WebFrontInput<T[number]>> | WebFrontEntries<T[number]>\n"
+                "                : never)\n"
                 "        : T;\n"
                 "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n";
         text += "\ninterface WebFrontBridge {\n"
                 "    readonly ready: Promise<void>;\n"
-                "    cppFunction<K extends keyof CppFunctions>(name: K): WebFrontCall<CppFunctions[K]>;\n";
+                "    cppFunction<K extends keyof CppFunctions>(name: K): CppFunctions[K];\n";
         if (!spaces.empty())
-            text += "    cppFunction<K extends keyof SpaceFunctions>(name: K): WebFrontCall<SpaceFunctions[K]>;\n";
+            text += "    cppFunction<K extends keyof SpaceFunctions>(name: K): SpaceFunctions[K];\n";
         text += "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
                 "}\n"
                 "\ndeclare const webFront: WebFrontBridge;\n";
