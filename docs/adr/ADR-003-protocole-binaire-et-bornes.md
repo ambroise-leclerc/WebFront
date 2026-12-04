@@ -25,6 +25,7 @@
 | 1.18 | 2026-11-05 | Acceptée | Ambroise Leclerc | Erreurs typées : le code `exception` porte un code d'erreur avant son message (#458, ADR-020, ADR-004). | [a51449b](https://github.com/ambroise-leclerc/WebFront/commit/a51449b7bf7796c2e23bddacf11af5ce891335a0) |
 | 1.19 | 2026-11-05 | Acceptée | Ambroise Leclerc | Les tuples d'un élément de liste s'imbriquent sur 32 niveaux au plus, dans les deux codecs, comptés à la descente ; une liste plus profonde, auparavant acceptée, est refusée (#457, ADR-020). | [c817501](https://github.com/ambroise-leclerc/WebFront/commit/c81750191ff0d1e1e1e8f4b42ee5ef49d0d69d64) |
 | 1.20 | 2026-12-04 | Proposée | Ambroise Leclerc | Conteneurs de la bibliothèque standard (#757) : séquences, ensembles, tables, adaptateurs et `std::mdspan` ; listes imbriquées ; éléments booléens, numériques et absents ; `std::optional` (code `undefined`), `std::variant` et `std::expected` en tuples ; formes unifiées ; éléments de tableau typé choisis par taille et signe. Aucun nouveau code de fil. | Branche `757-std-containers` |
+| 1.21 | 2026-12-04 | Proposée | Ambroise Leclerc | Structures nommées (#756) : un type décrit par `bridge::Struct<T>` (membres listés en C++23, ou réflexion C++26) est encodé comme le tuple de ses champs, sans code de fil ni changement du codec JavaScript ; bornes des champs numériques vérifiées au décodage C++ ; déclaration TypeScript en tuple étiqueté. | Branche `756-named-structs` |
 
 ## État et chronologie
 
@@ -88,6 +89,17 @@ alternatives de même forme. Un élément ne peut pas être une exception. Tuple
 au plus** dans un élément de liste, dans les deux codecs : le décodeur C++ et le codec JavaScript refusent le 33e niveau,
 l'encodeur C++ le refuse à la compilation (`maxListTupleDepth`, `wire_depth`) et l'encodeur JavaScript par une
 `TypeError` ; la borne protège la pile, que les décodeurs récursifs parcourent.
+Une **structure nommée** (version 1.21) est un type dont l'application décrit les membres par `bridge::Struct<T>`
+(`weblink/Structs.hpp`) : elle est encodée comme le **tuple de ses champs**, dans l'ordre de la description, qui devient
+le contrat avec la page. Aucun code de fil n'est ajouté et le codec JavaScript est inchangé (exception des changements
+purement C++) : la page lit et écrit un tableau, que la déclaration générée (`inspect::typescriptDeclaration<T>()`)
+type en tuple étiqueté. La forme « objet à propriétés nommées » a été écartée : elle demanderait un convertisseur dans
+la page ou un nouveau code, pour un gain que le typage du tuple donne déjà. Un champ numérique déclaré avec des bornes
+refuse au décodage C++ une valeur qui en sort ; un tuple d'une autre arité est refusé. Les descripteurs de formulaires
+(`forms::Description`) ne servent pas ici : leurs champs sont des textes lus et écrits par un formulaire et ne
+s'imbriquent pas. Avec la réflexion C++26, `struct Struct<T> : Reflected<T> { }` décrit les membres publics dans l'ordre
+de leur déclaration.
+
 Un type que le pont ne transporte pas échoue **à la compilation** de l'encodeur (`static_assert`), au lieu de n'être pas
 encodé ; une plage qui calcule ses éléments (une vue qui rend des valeurs) est refusée de même, car la trame emprunte ce
 qu'elle encode.

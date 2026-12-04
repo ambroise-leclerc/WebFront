@@ -530,7 +530,8 @@ enum class Shape : std::uint8_t {
     expected,  // a std::expected, shown as a variant of its value and its error
     atomic,    // a std::atomic, shown as the value it holds
     adaptor,   // a std::stack, std::queue or std::priority_queue, shown as its container
-    grid       // a std::mdspan, shown as the sequence of its elements
+    grid,      // a std::mdspan, shown as the sequence of its elements
+    record     // a structure described for the bridge (bridge::Struct), shown as a tuple whose members bear their names
 };
 
 template <typename T>
@@ -572,6 +573,8 @@ template <typename T>
         return Shape::paged;
     else if constexpr (HasDescription<U>)
         return Shape::described;
+    else if constexpr (bridge::described<U>)
+        return Shape::record;
     else if constexpr (formattable<U>)
         return Shape::formatted;
     else
@@ -579,9 +582,9 @@ template <typename T>
 }
 
 [[nodiscard]] constexpr std::string_view kindName(Shape shape) noexcept {
-    constexpr std::array<std::string_view, 20> names{"bool",   "integer",  "real",     "string",    "bitset",    "optional",  "variant",
+    constexpr std::array<std::string_view, 21> names{"bool",   "integer",  "real",     "string",    "bitset",    "optional",  "variant",
                                                      "tuple",  "map",      "sequence", "sequence",  "described", "formatted", "opaque",
-                                                     "string", "optional", "variant",  "formatted", "sequence",  "sequence"};
+                                                     "string", "optional", "variant",  "formatted", "sequence",  "sequence",  "tuple"};
     return names[static_cast<std::size_t>(shape)];
 }
 }  // namespace detail
@@ -963,7 +966,9 @@ struct Render {
                 return object.has_value() ? 0 : 1;
             else
                 return 1;
-        } else if constexpr (shape == Shape::adaptor)
+        } else if constexpr (shape == Shape::record)
+            return bridge::fieldCount<U>();
+        else if constexpr (shape == Shape::adaptor)
             return static_cast<std::size_t>(object.size());
         else if constexpr (shape == Shape::grid)
             return static_cast<std::size_t>(object.size());
@@ -1088,6 +1093,19 @@ struct Render {
                 held.label     = "value";
                 static_cast<void>(each(held));
             }
+        } else if constexpr (shape == Shape::record) {
+            std::size_t index = 0;
+            bool        more  = true;
+            bridge::forEachField(object, [&](const auto& member, auto& value) {
+                if (more && index >= first && index - first < count) {
+                    ChildView view    = indexedChild(index, child(value));
+                    auto [label, cut] = visibleText(member.name, maxTextBytes, true);
+                    view.label        = std::move(label);
+                    view.labelCut     = cut;
+                    more              = each(view);
+                }
+                ++index;
+            });
         } else if constexpr (shape == Shape::adaptor) {
             // Read through its container, which an adaptor gives to derived classes only: its elements are never written.
             const auto& container = msg::adaptor_access<U>::container(object);
@@ -1205,7 +1223,7 @@ struct Render {
                                               || std::is_same_v<U, std::string>);
     static constexpr bool hasChildren   = shape == Shape::optional || shape == Shape::variant || shape == Shape::tuple || shape == Shape::map
                                           || shape == Shape::sequence || shape == Shape::paged || shape == Shape::described || shape == Shape::pointer
-                                          || shape == Shape::expected || shape == Shape::adaptor || shape == Shape::grid;
+                                          || shape == Shape::expected || shape == Shape::adaptor || shape == Shape::grid || shape == Shape::record;
     /// Whether a child is reached at once: false for a range, or the container of an adaptor, that is walked from its start.
     static constexpr bool reachesDirectly = [] {
         if constexpr (shape == Shape::adaptor)

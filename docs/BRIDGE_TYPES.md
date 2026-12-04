@@ -23,10 +23,62 @@ names it.
 | `std::expected<T, E>` | tuple (boolean, value or error) | `[true, T] \| [false, E]`; `[true, null]` for `std::expected<void, E>` |
 | `std::stack`, `std::queue` | their container | as their container |
 | `std::priority_queue` | its elements in the order they would be popped | as its container |
+| a [named structure](#named-structures) | tuple of its fields | a labelled tuple: `[speed: number, title: string]` |
 | `std::mdspan` of numbers (C++ to JavaScript only) | tuple (typed array, extents) | `[TypedArray, Uint32Array]` |
 
 Containers nest: a `std::map<std::string, std::vector<std::optional<double>>>` is `[string, (number | null)[]][]`.
 The TypeScript column is what `inspect::typescriptType<T>()` writes and what the **Functions** inspector shows.
+
+## Named structures
+
+A structure crosses the bridge once its members are described. No wire code is added: it is the tuple of its fields, in
+the order of the description, and that order is the contract with the page.
+
+```cpp
+#include <webfront/WebFront.hpp>
+
+struct Settings {
+    int         speed{5};
+    std::string title;
+    std::vector<Point> path;             // another described structure, in a container
+};
+
+template <>
+struct webfront::bridge::Struct<Settings> {
+    static constexpr std::string_view name   = "Settings";
+    static constexpr auto             fields = std::tuple{field("speed", &Settings::speed, 1, 10),   // inclusive bounds
+                                                          field("title", &Settings::title), field("path", &Settings::path)};
+};
+
+app.cppFunction("applySettings", [](const Settings& settings) { /* ... */ });
+```
+
+- A field is any type of this page: scalars, strings, containers, optionals, other structures.
+- A numeric field declared with bounds refuses a value outside them when it comes from the page: the Promise is rejected
+  with `webfront.malformed` and the callback does not run. A tuple of another number of fields is refused likewise.
+- `inspect::typescriptDeclaration<Settings>()` writes the declaration of the page, a labelled tuple, with the bounds in
+  its comment. It declares the structures it holds too (name every structure of one file in one call,
+  `typescriptDeclaration<A, B>()`); write it to a `.d.ts` file of the project and `wf check` verifies the page against the C++ type:
+
+  ```ts
+  /** speed: 1 to 10 */
+  export type Settings = [speed: number, title: string, path: Point[]];
+  ```
+
+- The page reads the fields by position (`const [speed, title] = settings`); it does not receive an object with named
+  properties, and a plain JavaScript object does not cross the bridge.
+- A watch shows a described structure as a tuple whose members bear the names of its fields.
+
+With C++26 reflection (GCC 16, `-std=c++26 -freflection`) the description is one line: every public non-static data member
+is a field, in declaration order, and `[[=webfront::bridge::Range{1, 10}]]` bounds a numeric member.
+A public bit-field is refused at compile time: use a plain member.
+
+```cpp
+template <> struct webfront::bridge::Struct<Settings> : Reflected<Settings> { };
+```
+
+These descriptions are independent of the [forms](FORMS.md) descriptors, whose fields are texts read and written by a
+form and do not nest.
 
 ## Numbers
 

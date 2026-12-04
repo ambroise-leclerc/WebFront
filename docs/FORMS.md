@@ -123,7 +123,9 @@ example from a build step or an application [command](DEVELOPER_ENVIRONMENT.md),
 test (`JourneyDeclaration`, `JourneyCheck`) writes this declaration into its project and checks a
 module that uses it, including `@ts-expect-error` lines for an unknown choice, a wrong type, an
 extra member, a missing member and a write to a read-only member. The declaration describes values;
-the bridge still transports only the types of [ADR-004](adr/ADR-004-appels-asynchrones-et-erreurs.md).
+the bridge still transports only the types of [ADR-004](adr/ADR-004-appels-asynchrones-et-erreurs.md). To pass a whole
+structure through the bridge, describe it with `webfront::bridge::Struct<T>` instead: see
+[named structures](BRIDGE_TYPES.md#named-structures).
 
 ## Optional C++26 reflection
 

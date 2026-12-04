@@ -11,6 +11,7 @@
 
 #include "../BridgeError.hpp"
 #include "../http/BuffersPolicy.hpp"
+#include "Structs.hpp"
 
 #include <algorithm>
 #include <array>
@@ -353,6 +354,32 @@ struct wire_depth<T>
     : std::integral_constant<std::size_t, is_numeric_array_element_v<bridge_range_element_t<T>> ? 0 : 1 + wire_depth_v<bridge_range_element_t<T>>> { };
 template <container_adaptor T>
 struct wire_depth<T> : std::integral_constant<std::size_t, wire_depth_v<typename T::container_type>> { };
+
+namespace detail {
+/// The deepest nesting among the members of a described structure.
+template <typename T>
+consteval std::size_t structMemberDepth() {
+    std::size_t deepest = 0;
+    if constexpr (bridge::listed<T>)
+        std::apply(
+            [&](const auto&... member) {
+                ((deepest = std::max(deepest, wire_depth_v<decltype(std::declval<T&>().*(member.pointer))>)), ...);
+            },
+            bridge::Struct<T>::fields);
+#if defined(__cpp_impl_reflection) && defined(__cpp_expansion_statements)
+    else {
+        template for (constexpr auto member : std::define_static_array(
+                          std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) if constexpr (std::meta::is_public(member))
+            deepest = std::max(deepest, wire_depth_v<decltype(std::declval<T&>().[:member:])>);
+    }
+#endif
+    return deepest;
+}
+}  // namespace detail
+/// A described structure is the tuple of its fields.
+template <typename T>
+    requires bridge::described<T> && (!bridge_range<T>) && (!container_adaptor<T>)
+struct wire_depth<T> : std::integral_constant<std::size_t, 1 + detail::structMemberDepth<T>()> { };
 
 /// The former name of wire_depth for tuples.
 template <typename T>
@@ -801,6 +828,13 @@ public:
                     ((encodeParameter(tupleArgs, frame)), ...);
                 },
                 t);
+        } else if constexpr (bridge::described<ParamType>) {
+            // A named structure is the tuple of its fields, in the order of its description.
+            static_assert(bridge::fieldCount<ParamType>() <= 255, "A WebFront structure cannot exceed 255 fields");
+            encodeTypeHeader(msg::CodedType::tuple, static_cast<uint8_t>(bridge::fieldCount<ParamType>()), frame);
+            bridge::forEachField(t, [&](const auto&, const auto& member) {
+                encodeParameter(member, frame);
+            });
         } else if constexpr (is_optional_v<ParamType>) {
             if (t.has_value())
                 encodeParameter(*t, frame);
@@ -880,7 +914,9 @@ public:
                 throw std::runtime_error("Wrong parameter type: no value expected");
             data = data.subspan(1);
             return;
-        } else if constexpr (is_variant_v<T>)
+        } else if constexpr (bridge::described<T>)
+            return decodeStruct(param, data);
+        else if constexpr (is_variant_v<T>)
             return decodeVariant(param, data);
         else if constexpr (is_expected_v<T>)
             return decodeExpected(param, data);
@@ -1309,6 +1345,43 @@ private:
             decodeListElements(param, count, data);
         } else
             throw std::runtime_error("Wrong parameter type : std::tuple expected");
+    }
+
+    /// Decodes a named structure from the tuple of its fields; a numeric field outside its declared bounds is refused.
+    template <typename T>
+    static void decodeStruct(T& param, std::span<const std::byte>& data) {
+        const std::string name{bridge::structName<T>()};
+        if (data.size() < 2u || static_cast<CodedType>(data[0]) != CodedType::tuple)
+            throw std::runtime_error("Wrong parameter type: the tuple of the fields of " + name + " is expected");
+        if (static_cast<std::size_t>(data[1]) != bridge::fieldCount<T>())
+            throw std::runtime_error(name + " has " + std::to_string(bridge::fieldCount<T>()) + " fields but "
+                                     + std::to_string(static_cast<std::size_t>(data[1])) + " were given");
+        data = data.subspan(2);
+        bridge::forEachField(param, [&](const auto& member, auto& value) {
+            using Value = std::remove_cvref_t<decltype(value)>;
+            if constexpr (std::remove_cvref_t<decltype(member)>::bounded) {
+                const auto refuse = [&] {
+                    throw std::runtime_error("The field " + std::string(member.name) + " of " + name + " is outside its bounds");
+                };
+                // The number is checked as sent: its conversion could bring 10.9, or a float just above 10, within 1 to 10.
+                // A float member also accepts the float nearest to a bound, which is what C++ itself sends for it.
+                if (data.size() >= 1u + sizeof(double) && static_cast<CodedType>(data[0]) == CodedType::number) {
+                    double sent;
+                    std::copy_n(&data[1], sizeof(sent), reinterpret_cast<std::byte*>(&sent));
+                    const double min = static_cast<double>(member.min), max = static_cast<double>(member.max);
+                    const double low  = std::min(min, static_cast<double>(static_cast<Value>(member.min)));
+                    const double high = std::max(max, static_cast<double>(static_cast<Value>(member.max)));
+                    if (!(sent >= low && sent <= high))
+                        refuse();
+                }
+                decodeParameter(value, data);
+                // The bounds of a 64-bit integer may be finer than a double.
+                if constexpr (std::is_integral_v<Value>)
+                    if (value < member.min || value > member.max)
+                        refuse();
+            } else
+                decodeParameter(value, data);
+        });
     }
 
     /// Reads the header of the two-field tuple that carries a std::variant or a std::expected.
