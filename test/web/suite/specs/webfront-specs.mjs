@@ -564,6 +564,17 @@ describe('WebFront browser integration', () => {
         expect(webFront.pendingCalls.size).toBe(0);
     });
 
+    it('rejects an abandoned call even when its connection is already closing', async () => {
+        const bridge = new WebFrontBridge();
+        await bridge.ready;
+        const controller = new AbortController();
+        const answer = bridge.cppFunction('deferredEcho', {signal: controller.signal})('closing', 30000).then(() => null, error => error);
+        bridge.socket.close();
+        controller.abort();  // before the close event is handled
+        expect((await answer).name).toBe('AbortError');
+        expect(bridge.pendingCalls.size).toBe(0);
+    });
+
     it('rejects a pending deferred call when its browser connection closes', async () => {
         const bridge = new WebFrontBridge();
         await bridge.ready;

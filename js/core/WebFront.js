@@ -752,8 +752,9 @@
                     return;
                 this.pendingCalls.delete(callId);
                 this.highestAbandonedCallId = Math.max(this.highestAbandonedCallId, callId);
-                this.sendCancel(callId);
+                // Settled first: a socket that is closing must not leave the Promise pending because nothing can be sent.
                 pending.reject(reason, outcome);  // an inspector tells an expired call from a cancelled one
+                this.sendCancel(callId);
             };
             const aborted = () => abandon(signal.reason, "cancelled");
             pending.resolve = value => { release(); resolve(value); };
@@ -763,7 +764,10 @@
                 timer = setTimeout(() => abandon(bridgeError(BridgeCode.timeout, `The call to ${pending.name} timed out after ${timeout} ms`), "expired"), timeout);
         }
 
+        /// Best effort: a connection that is closing stops the C++ work by itself.
         sendCancel(callId) {
+            if (this.socket.readyState !== WebSocket.OPEN)
+                return;
             const buffer = new ArrayBuffer(headerBytes);
             const view = new DataView(buffer);
             view.setUint8(0, Command.cancelCall);
