@@ -24,7 +24,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <shared_mutex>
 #include <source_location>
 #include <stdexcept>
@@ -32,6 +31,8 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <typeindex>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -165,17 +166,20 @@ template <typename T>
 namespace detail {
 /// Appends the declarations of the described structures that T is or holds, each once and after those it names.
 template <typename T>
-void declareStructures(std::set<std::string>& declared, std::string& text) {
+void declareStructures(std::map<std::string, std::type_index>& declared, std::string& text) {
     using U = std::remove_cvref_t<T>;
     if constexpr (bridge::described<U>) {
-        static_assert(std::default_initializable<U>, "A declared structure must be default-constructible");
-        if (!declared.insert(std::string{bridge::structName<U>()}).second)
+        const auto [known, inserted] = declared.try_emplace(std::string{bridge::structName<U>()}, std::type_index(typeid(U)));
+        if (!inserted) {
+            if (known->second != std::type_index(typeid(U)))
+                throw std::logic_error("Two described structures are named " + known->first + ": give each its own name");
             return;
+        }
         std::string fields, bounds;
-        const U     object{};
-        bridge::forEachField(object, [&](const auto& member, const auto& value) {
-            declareStructures<decltype(value)>(declared, text);
-            fields += (fields.empty() ? "" : ", ") + std::string(member.name) + ": " + typescriptName<decltype(value)>();
+        bridge::forEachMember<U>([&](const auto& member) {
+            using Value = std::remove_cvref_t<decltype(std::declval<U&>().*(member.pointer))>;
+            declareStructures<Value>(declared, text);
+            fields += (fields.empty() ? "" : ", ") + std::string(member.name) + ": " + typescriptName<Value>();
             if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
                 bounds += (bounds.empty() ? "" : "; ") + std::string(member.name) + ": " + std::format("{} to {}", member.min, member.max);
         });
@@ -210,8 +214,8 @@ void declareStructures(std::set<std::string>& declared, std::string& text) {
 template <typename... T>
     requires(bridge::described<T> && ...)
 [[nodiscard]] std::string typescriptDeclaration() {
-    std::set<std::string> declared;
-    std::string           text;
+    std::map<std::string, std::type_index> declared;
+    std::string                            text;
     (detail::declareStructures<T>(declared, text), ...);
     return text;
 }

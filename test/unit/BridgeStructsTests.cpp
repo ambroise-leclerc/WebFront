@@ -32,7 +32,25 @@ namespace {
 struct Ratio {
     float value{1};
 };
+struct Fixed {
+    explicit Fixed(int given) : value(given) { }
+    int value;
+};
+struct OtherPoint {
+    double z{};
+};
 }  // namespace
+
+template <>
+struct webfront::bridge::Struct<Fixed> {
+    static constexpr std::string_view name   = "Fixed";
+    static constexpr auto             fields = std::tuple{field("value", &Fixed::value)};
+};
+template <>
+struct webfront::bridge::Struct<OtherPoint> {
+    static constexpr std::string_view name   = "Point";
+    static constexpr auto             fields = std::tuple{field("z", &OtherPoint::z)};
+};
 
 template <>
 struct webfront::bridge::Struct<Ratio> {
@@ -162,6 +180,14 @@ const Scenario namedStructures{
                         (readAs<Ratio>(bytes));
                     });
                 }
+            });
+            then("a structure without a default constructor is declared", [&] {
+                requireEqual(inspect::typescriptDeclaration<Fixed>(), string{"export type Fixed = [value: number];\n"});
+            });
+            then("two structures of the same name are refused", [&] {
+                requireThrows<logic_error>([&] {
+                    static_cast<void>(inspect::typescriptDeclaration<Point, OtherPoint>());
+                });
             });
             then("two structures sharing another are declared with it once", [&] {
                 requireEqual(inspect::typescriptDeclaration<Point, Point>(), string{"export type Point = [x: number, y: number];\n"});

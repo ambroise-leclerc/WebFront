@@ -116,15 +116,15 @@ template <typename T>
 inline constexpr std::size_t listedFieldCount = std::tuple_size_v<std::remove_cvref_t<decltype(Struct<T>::fields)>>;
 }  // namespace detail
 
-/// Calls `visit(description of the member, member)` for each field of `object`, in the order of the description.
-template <typename Object, typename Visitor>
-    requires described<Object>
-constexpr void forEachField(Object& object, Visitor&& visit) {
-    using T = std::remove_cv_t<Object>;
+/// Calls `visit(description of the member)` for each field of the described structure T, in the order of the description.
+/// No object of T is needed.
+template <typename T, typename Visitor>
+    requires described<T>
+constexpr void forEachMember(Visitor&& visit) {
     if constexpr (listed<T>)
         std::apply(
             [&](const auto&... member) {
-                (visit(member, object.*(member.pointer)), ...);
+                (visit(member), ...);
             },
             Struct<T>::fields);
 #if defined(__cpp_impl_reflection) && defined(__cpp_expansion_statements)
@@ -142,14 +142,22 @@ constexpr void forEachField(Object& object, Visitor&& visit) {
                     static_assert(static_cast<double>(static_cast<Bound>(range.min)) == range.min
                                       && static_cast<double>(static_cast<Bound>(range.max)) == range.max,
                                   "The bounds of an integer member must be integers of its type");
-                    visit(BoundedMember<T, M>{std::meta::identifier_of(member), &[:member:], static_cast<Bound>(range.min), static_cast<Bound>(range.max)},
-                          object.[:member:]);
+                    visit(BoundedMember<T, M>{std::meta::identifier_of(member), &[:member:], static_cast<Bound>(range.min), static_cast<Bound>(range.max)});
                 } else
-                    visit(Member<T, M>{std::meta::identifier_of(member), &[:member:]}, object.[:member:]);
+                    visit(Member<T, M>{std::meta::identifier_of(member), &[:member:]});
             }
         }
     }
 #endif
+}
+
+/// Calls `visit(description of the member, member)` for each field of `object`, in the order of the description.
+template <typename Object, typename Visitor>
+    requires described<Object>
+constexpr void forEachField(Object& object, Visitor&& visit) {
+    forEachMember<std::remove_cv_t<Object>>([&](const auto& member) {
+        visit(member, object.*(member.pointer));
+    });
 }
 
 /// The number of fields of the described structure T.
