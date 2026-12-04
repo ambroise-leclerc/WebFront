@@ -338,4 +338,6 @@ for await (const step of webFront.cppStream("progress")(100)) show(step);
   Shutdown stops and joins the producer.
 - The back-pressure is that of the network. Values received and not yet read accumulate in the page; with
   `{latest: true}` only the last one is kept.
+- As for any cancelled call, the page keeps the identifier of an abandoned stream until the connection closes, a few
+  bytes each: C++ sends nothing for it, so nothing would say when it is free again.
 - The call is sent at the first `next()`. A stream has no delay: `defaultTimeout` does not apply to it.
