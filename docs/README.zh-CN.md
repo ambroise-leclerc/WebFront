@@ -532,7 +532,7 @@ CI 在 Windows、macOS 和 Linux 上验证 C++ 与原生浏览器路径。扩展
 
 - WebFront 在后台线程运行 HTTP/WebSocket 服务，回调在该线程逐个执行，避免在回调中阻塞线程。从任意线程都可以调用浏览器函数（`jsFunction`、`app.broadcast(name)(...)`），这些调用不会等待服务器线程。WKWebView、WebKitGTK 和 CEF 等前端通常要求在主线程创建并显示窗口，WebView2 可使用次线程。保留自身循环的应用可使用 `app.start()`（打开系统浏览器并立即返回）、`app.requestClose()` 或 `webfront::UIThread`。应用协程使用 `app.spawn(task)` 或 `ui.spawn(task)`。见[线程规则](ASYNC_EXECUTION.md#threads)、[宿主集成](HOST_INTEGRATION.md)及[异步执行与取消](ASYNC_EXECUTION.md)。
 - JavaScript 调用 C++ 始终返回 Promise。C++ 调用 JavaScript 时，`ui.jsFunction(name)(...)` 只发出调用，`ui.jsFunction<R>(name)(...)` 则返回 `std::future<R>`。函数不存在、异常、答复格式错误或连接断开都会使带返回类型的调用失败。
-- 二进制桥接支持标量、字符串、元组、数值类型化数组、压缩位集及受支持的复合值的同构列表。任意对象不能通过桥接传输。字符串和消息受消息大小策略限制，默认上限为 64 MiB。达到 65,536 字节的字符串使用长字符串编码。见[二进制桥接约定](adr/ADR-003-protocole-binaire-et-bornes.md)。
+- 二进制桥接支持标量、字符串、元组、数值类型化数组、压缩位集，以及可嵌套的标准库容器：序列、集合、映射、`std::optional`、`std::variant` 和 `std::expected`（见[桥接类型](BRIDGE_TYPES.md)）。任意对象不能通过桥接传输。字符串和消息受消息大小策略限制，默认上限为 64 MiB。达到 65,536 字节的字符串使用长字符串编码。见[二进制桥接约定](adr/ADR-003-protocole-binaire-et-bornes.md)。
 - 开发项目需显式开放访问，适用于可信本地代码。下载的工具拥有应用的桥接权限，脚本授权仅约束 `context` API，两者均不提供沙箱。只支持能在浏览器中运行的包，安装脚本和原生扩展不会执行。编译 TypeScript 时只转换代码，类型检查由 `wf check` 使用项目锁定版本的编译器单独运行。
 - 可选的[原生伪终端](PTY.md)在 Linux、macOS 和 Windows 上将应用指定的程序连接到 xterm.js。
 - 可选的 [`@webfront/react` 适配器](REACT.md)提供合并更新的 C++ store 和空的 React 岛。`WebFrontLifeReact` 演示了在生命游戏的 React 界面中嵌入 C++ 面板。用于发布到包仓库的归档在本地生成。

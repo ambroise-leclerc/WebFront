@@ -105,6 +105,9 @@ let finishSlowSender;
 let finishListChecks;
 const listChecks = new Promise(resolve => { finishListChecks = resolve; });
 
+let finishContainerChecks;
+const containerChecks = new Promise(resolve => { finishContainerChecks = resolve; });
+
 let finishErrorChecks;
 const errorChecks = new Promise(resolve => { finishErrorChecks = resolve; });
 
@@ -149,6 +152,20 @@ globalThis.webfrontTests = {
     rejectLong() { return Promise.reject(Object.assign(new Error('\u00e9'.repeat(40000)), {code: 'long'})); },
     errorChecksFinished(passed) { finishErrorChecks(passed); },
     listChecksFinished(passed) { finishListChecks(passed); },
+    seriesEcho(value) {
+        // A std::map arrives as the list of its entries, each a tuple of its key and of the list it maps to.
+        if (!Array.isArray(value) || !value.every(entry => Array.isArray(entry) && entry.length === 2 && Array.isArray(entry[1])))
+            throw new Error('A C++ map must arrive as an array of [key, value] entries');
+        if (value[0][1][1] !== null) throw new Error('An empty std::optional must arrive as null');
+        return new Map(value.map(([key, samples]) => [key, globalThis.webFront.list(samples)]));
+    },
+    setEcho(value) {
+        if (!Array.isArray(value)) throw new Error('A C++ set must arrive as an array');
+        return new Set(value);
+    },
+    nullValue() { return null; },
+    duplicateKeys() { return globalThis.webFront.list(['twice', 'twice']); },
+    containerChecksFinished(passed) { finishContainerChecks(passed); },
     senderValue(value) { return Promise.resolve(`sender:${value}`); },
     senderVoid() {},
     senderThrows() { return Promise.reject(new Error('sender browser failure')); },
@@ -259,15 +276,84 @@ describe('WebFront browser integration', () => {
         await expectAsync(webFront.cppFunction('listEcho')(webFront.list(['still works']))).toBeResolvedTo(['still works']);
     });
 
-    it('refuses to send a heterogeneous or nested list, and C++ refuses a wrong element type', async () => {
+    it('refuses to send a heterogeneous list, and C++ refuses a wrong element type', async () => {
         const echo = webFront.cppFunction('listEcho');
         await expectAsync(echo(webFront.list(['text', new Uint8Array(1)]))).toBeRejectedWithError(TypeError, /not of one type/);
-        await expectAsync(echo(webFront.list([webFront.list(['a'])]))).toBeRejectedWithError(TypeError, /cannot contain lists/);
-        await expectAsync(echo(webFront.list([[webFront.list(['a'])]]))).toBeRejectedWithError(TypeError, /cannot contain lists/);
-        await expectAsync(echo(webFront.list([1, 2]))).toBeRejectedWithError(TypeError, /typed array/);
-        await expectAsync(echo(webFront.list([true, false]))).toBeRejectedWithError(TypeError, /typed array/);
+        await expectAsync(echo(webFront.list([webFront.list(['a']), webFront.list([1])]))).toBeRejectedWithError(TypeError, /not of one type/);
+        await expectAsync(echo(webFront.list([['a', 1], ['b', 'c']]))).toBeRejectedWithError(TypeError, /not of one type/);
+        // A well-formed list of another element type than the callback's is refused by C++.
+        await expectAsync(echo(webFront.list([webFront.list(['a'])]))).toBeRejectedWithError(/wrong parameter type|Wrong parameter type/i);
+        await expectAsync(echo(webFront.list([1, 2]))).toBeRejectedWithError(/wrong parameter type|Wrong parameter type/i);
         await expectAsync(echo(webFront.list([[1, 2], [3, 4]]))).toBeRejectedWithError(/wrong parameter type|Wrong parameter type/i);
         await expectAsync(echo(webFront.list(['still', 'works']))).toBeResolvedTo(['still', 'works']);
+    });
+
+    it('exchanges standard containers with C++ senders: a map of lists of optionals, a set, an absent value', async () => {
+        await expectAsync(containerChecks).toBeResolvedTo(true);
+    });
+
+    it('sends a Map, nested lists and null to C++ containers and receives them back', async () => {
+        const series = new Map([['a', webFront.list([1.5, null, -3])], ['b', webFront.list([])]]);
+        expect(await webFront.cppFunction('seriesEcho')(series)).toEqual([['a', [1.5, null, -3]], ['b', []]]);
+        expect(await webFront.cppFunction('seriesEcho')(new Map())).toEqual([]);
+        const table = webFront.list([webFront.list(['a', 'b']), webFront.list([]), webFront.list(['c'])]);
+        expect(await webFront.cppFunction('tableEcho')(table)).toEqual([['a', 'b'], [], ['c']]);
+        // A std::map keeps one value per key and sorts its keys.
+        const sorted = await webFront.cppFunction('seriesEcho')(new Map([['z', webFront.list([1])], ['m', webFront.list([null])]]));
+        expect(sorted.map(([key]) => key)).toEqual(['m', 'z']);
+        await expectAsync(webFront.cppFunction('seriesEcho')(webFront.list([['k', webFront.list([1])], ['k', webFront.list([2])]])))
+            .toBeRejectedWithError(/key occurs twice/);
+        expect(await webFront.cppFunction('multimapEcho')(webFront.list([[1, 'a'], [1, 'b'], [0, 'c']]))).toEqual([[0, 'c'], [1, 'a'], [1, 'b']]);
+    });
+
+    it('sends a Set, numbers and booleans to C++ sets, deques and vectors of bool', async () => {
+        expect(await webFront.cppFunction('setEcho')(new Set(['b', 'a', 'b']))).toEqual(['a', 'b']);
+        await expectAsync(webFront.cppFunction('setEcho')(webFront.list(['a', 'a']))).toBeRejectedWithError(/key occurs twice/);
+        // A container of numbers comes back as a typed array, and accepts a typed array or a list of numbers.
+        const typed = await webFront.cppFunction('dequeEcho')(new Int32Array([3, -1, 2]));
+        expect(typed).toBeInstanceOf(Int32Array);
+        expect(Array.from(typed)).toEqual([3, -1, 2]);
+        expect(Array.from(await webFront.cppFunction('dequeEcho')(webFront.list([3, -1, 2])))).toEqual([3, -1, 2]);
+        expect(Array.from(await webFront.cppFunction('dequeEcho')([7, 8]))).toEqual([7, 8]);
+        await expectAsync(webFront.cppFunction('dequeEcho')(new Float64Array([1]))).toBeRejected();
+        expect(await webFront.cppFunction('flagsEcho')(webFront.list([true, false, true]))).toEqual([true, false, true]);
+        expect(Array.from(await webFront.cppFunction('priorityFromCpp')())).toEqual([9, 4, 2]);
+    });
+
+    it('exchanges optionals, variants and expected values with C++', async () => {
+        expect(await webFront.cppFunction('optionalEcho')('here')).toBe('here');
+        expect(await webFront.cppFunction('optionalEcho')(null)).toBeNull();
+        expect(await webFront.cppFunction('optionalEcho')(undefined)).toBeNull();
+        // A value that is not optional refuses null.
+        await expectAsync(webFront.cppFunction('listEcho')(null)).toBeRejected();
+        // A std::variant is the index of its alternative and its value.
+        expect(await webFront.cppFunction('choiceEcho')([1, 2.5])).toEqual([1, 2.5]);
+        expect(await webFront.cppFunction('choiceEcho')([2, 'text'])).toEqual([2, 'text']);
+        expect(await webFront.cppFunction('choiceEcho')([0, null])).toEqual([0, null]);
+        await expectAsync(webFront.cppFunction('choiceEcho')([3, 1])).toBeRejectedWithError(/out of range/);
+        await expectAsync(webFront.cppFunction('choiceEcho')([1, 'text'])).toBeRejected();
+        // A std::expected tells its value from its error by its first field.
+        const [ok, value] = await webFront.cppFunction('expectedFromCpp')(true);
+        expect(ok).toBeTrue();
+        expect(Array.from(value)).toEqual([1, 2, 3]);
+        expect(await webFront.cppFunction('expectedFromCpp')(false)).toEqual([false, 'refused']);
+    });
+
+    it('decodes nested lists up to the shared depth and unifies the shapes of their elements', () => {
+        const encode = value => {
+            const view = new DataView(new ArrayBuffer(webFront.parameterSize(value)));
+            webFront.encodeParameter(value, view, 0);
+            return view;
+        };
+        const back = value => webFront.decodeParameters(1, encode(value))[0][0];
+        expect(back(webFront.list([webFront.list([]), webFront.list([['a', null]]), webFront.list([['b', 2]])])))
+            .toEqual([[], [['a', null]], [['b', 2]]]);
+        expect(back(new Map([['k', new Set([1, 2])]]))).toEqual([['k', [1, 2]]]);
+        const nest = levels => { let value = 'x'; for (let level = 0; level < levels; ++level) value = webFront.list([value]); return value; };
+        expect(() => encode(nest(33))).not.toThrow();           // the outermost list and 32 levels inside its element
+        expect(() => encode(nest(34))).toThrowError(TypeError, /at most 32 deep/);
+        expect(() => encode(webFront.list([webFront.list([true]), webFront.list([1])]))).toThrowError(TypeError, /not of one type/);
+        expect(webFront.listElementDepth).toBeUndefined();
     });
 
     it('resumes C++ coroutines with sender values, void completion and exceptions', async () => {

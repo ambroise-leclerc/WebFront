@@ -12,10 +12,20 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <expected>
+#include <forward_list>
+#include <map>
+#include <optional>
+#include <queue>
+#include <set>
 #include <span>
+#include <stack>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_set>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -75,5 +85,23 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     decode<std::vector<float>>(bytes);
     decode<std::vector<double>>(bytes);
     decode<std::array<std::uint8_t, 3>>(bytes);
+    // The containers of the standard library (#757): nested lists, maps, sets, absent values and discriminated unions.
+    decode<std::vector<std::string>>(bytes);
+    decode<std::vector<std::vector<std::string>>>(bytes);
+    decode<std::vector<std::optional<double>>>(bytes);
+    decode<std::vector<bool>>(bytes);
+    decode<std::deque<std::int32_t>>(bytes);
+    decode<std::forward_list<std::string>>(bytes);
+    decode<std::set<std::string>>(bytes);
+    decode<std::unordered_set<std::int32_t>>(bytes);
+    decode<std::map<std::string, std::vector<std::optional<double>>>>(bytes);
+    decode<std::multimap<std::int32_t, std::string>>(bytes);
+    decode<std::array<std::string, 2>>(bytes);
+    decode<std::optional<std::string>>(bytes);
+    decode<std::variant<std::monostate, double, std::string, std::vector<std::string>>>(bytes);
+    decode<std::expected<std::vector<std::int32_t>, std::string>>(bytes);
+    decode<std::expected<void, std::string>>(bytes);
+    decode<std::priority_queue<std::int32_t>>(bytes);
+    decode<std::stack<std::string>>(bytes);
     return 0;
 }

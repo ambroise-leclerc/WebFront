@@ -74,6 +74,7 @@
     /// Wire type -> decoder, so decodeValue stays a lookup instead of a chain of comparisons.
     /// Every typed array code shares one entry; the handler reads the width back off the code.
     const valueDecoders = new Map([
+        [ParamType.undefined, () => ({value: null, bytes: 1})],
         [ParamType.booleanTrue, () => ({value: true, bytes: 1})],
         [ParamType.booleanFalse, () => ({value: false, bytes: 1})],
         [ParamType.number, (bridge, type, view, offset) => bridge.decodeNumber(view, offset)],
@@ -97,45 +98,75 @@
         }
     }
 
-    /// The shape of a wire value: two list elements must have the same one. Strings share a shape whatever their length
-    /// header, typed arrays one per element type (the compact and the regular Uint8Array alike), tuples one made of their elements'.
+    /// The list a value is sent as, null when it is not one: a webFront.list(), a Set (its values) or a Map (its entries,
+    /// each a tuple of a key and a value).
+    function asList(value) {
+        if (value instanceof WebFrontList) return value;
+        return value instanceof Map || value instanceof Set ? new WebFrontList(value) : null;
+    }
+
+    /// The shape of a wire value: the elements of a list must have shapes that agree. Strings share a shape whatever their
+    /// length header, typed arrays one per element type (the compact and the regular Uint8Array alike), a tuple has the
+    /// shapes of its fields (`f`) and a list the shape its elements share (`e`, absent while none is known). The absence of
+    /// a value agrees with any shape, as an empty list does with any list.
+    const noShape = Object.freeze({k: "u"});
+
     function wireShape(type) {
         switch (type) {
+        case ParamType.undefined:
+            return noShape;
         case ParamType.booleanTrue:
         case ParamType.booleanFalse:
-            return "b";
+            return {k: "b"};
         case ParamType.number:
-            return "n";
+            return {k: "n"};
         case ParamType.smallString:
         case ParamType.string:
         case ParamType.longString:
-            return "s";
+            return {k: "s"};
         case ParamType.exception:
-            return "e";
+            return {k: "e"};
         case ParamType.smallArrayU8:
-            return `a${ParamType.arrayU8}`;
-        case ParamType.list:
-            return "L";
+            return {k: "a", c: ParamType.arrayU8};
         default:
-            return `a${type}`;
+            return {k: "a", c: type};
         }
     }
 
-    /// Tuples nest at most this deep inside a list element, as in the C++ codec (ADR-003).
+    /// The shape two shapes agree on, null when they do not.
+    function unifyShapes(first, second) {
+        if (second.k === "u") return first;
+        if (first.k === "u") return second;
+        if (first.k !== second.k) return null;
+        switch (first.k) {
+        case "a":
+            return first.c === second.c ? first : null;
+        case "(": {
+            if (first.f.length !== second.f.length) return null;
+            const fields = [];
+            for (let index = 0; index < first.f.length; ++index) {
+                const field = unifyShapes(first.f[index], second.f[index]);
+                if (!field) return null;
+                fields.push(field);
+            }
+            return {k: "(", f: fields};
+        }
+        case "[": {
+            if (!second.e) return first;
+            if (!first.e) return second;
+            const element = unifyShapes(first.e, second.e);
+            return element ? {k: "[", e: element} : null;
+        }
+        default:
+            return first;
+        }
+    }
+
+    /// Tuples and lists nest at most this deep inside a list element, as in the C++ codec (ADR-003).
     const maxListTupleDepth = 32;
 
-    /// A list element is neither a list nor a tuple holding one (their shapes contain "L"), and nests tuples at most
-    /// maxListTupleDepth deep (the parentheses of its shape).
-    function requireListElementShape(shape) {
-        if (shape.includes("L"))
-            throw new TypeError("WebFront lists cannot contain lists");
-        let depth = 0;
-        for (const character of shape) {
-            if (character === "(" && ++depth > maxListTupleDepth)
-                throw new TypeError(`WebFront list elements nest tuples at most ${maxListTupleDepth} deep`);
-            else if (character === ")")
-                --depth;
-        }
+    function tooDeep() {
+        return new TypeError(`WebFront list elements nest tuples and lists at most ${maxListTupleDepth} deep`);
     }
 
     function isTypedArray(value) {
@@ -569,13 +600,13 @@
             // is refused at the limit and never exhausts the stack.
             const counted = this.listElementDepth !== undefined;
             if (counted && this.listElementDepth >= maxListTupleDepth)
-                throw new TypeError(`WebFront list elements nest tuples at most ${maxListTupleDepth} deep`);
+                throw tooDeep();
             if (counted)
                 ++this.listElementDepth;
             try {
                 const shapes = [];
                 const [tuple, consumed] = this.decodeParameters(view.getUint8(offset + 1), view, offset + 2, shapes);
-                return {value: tuple, bytes: 2 + consumed, shape: `(${shapes.join(",")})`};
+                return {value: tuple, bytes: 2 + consumed, shape: {k: "(", f: shapes}};
             } finally {
                 if (counted)
                     --this.listElementDepth;
@@ -590,19 +621,21 @@
             requireBytes(view, offset + 5, count, "list elements");
             const values = [];
             let cursor = offset + 5;
-            let listShape = null;
+            let listShape = noShape;
+            // A list inside a list element is one more level of its nesting; each element of the outermost list counts its own.
             const outerDepth = this.listElementDepth;
+            if (outerDepth !== undefined && outerDepth >= maxListTupleDepth)
+                throw tooDeep();
+            const elementDepth = outerDepth === undefined ? 0 : outerDepth + 1;
             try {
                 for (let index = 0; index < count; ++index) {
                     requireBytes(view, cursor, 1, "list element type");
                     if (view.getUint8(cursor) === ParamType.exception)
                         throw new TypeError("A WebFront list element cannot be an exception");
-                    this.listElementDepth = 0;  // each element counts its own tuple nesting
+                    this.listElementDepth = elementDepth;
                     const {value, bytes, shape} = this.decodeValue(view.getUint8(cursor), view, cursor);
-                    requireListElementShape(shape);
-                    if (listShape === null)
-                        listShape = shape;
-                    else if (shape !== listShape)
+                    listShape = unifyShapes(listShape, shape);
+                    if (!listShape)
                         throw new TypeError("WebFront list elements are not of one type");
                     values.push(value);
                     cursor += bytes;
@@ -610,7 +643,7 @@
             } finally {
                 this.listElementDepth = outerDepth;
             }
-            return {value: values, bytes: cursor - offset, shape: "L"};
+            return {value: values, bytes: cursor - offset, shape: count === 0 ? {k: "["} : {k: "[", e: listShape}};
         }
 
         /// Resolves the element spec and length prefix for a typed array, whose header is 2 bytes in the
@@ -640,9 +673,10 @@
             return {value: result, bytes: headerSize + byteLength};
         }
 
-        /// Marks `items` to be sent as a list: any number of elements of one type, each a string, a typed array or a tuple, which
-        /// C++ receives as a std::vector. Numbers go as a typed array (a list of numbers or booleans is refused). A plain
-        /// array is a tuple of at most 255 elements of any types.
+        /// Marks `items` to be sent as a list: any number of elements of one type (strings, booleans, numbers, typed arrays,
+        /// tuples or other lists; `null` where C++ expects a std::optional), which C++ receives as a container. A typed array
+        /// carries numbers more compactly. A plain array is a tuple of at most 255 elements of any types; a Set is sent as
+        /// the list of its values and a Map as the list of its entries.
         list(items) {
             return new WebFrontList(items);
         }
@@ -743,6 +777,8 @@
         }
 
         parameterSize(value) {
+            if (value === null || value === undefined)
+                return 1;
             switch (typeof value) {
             case "boolean":
                 return 1;
@@ -764,8 +800,9 @@
 
         /// The encoded size of a list, tuple or typed array.
         objectParameterSize(value) {
-            if (value instanceof WebFrontList)
-                return this.listParameterSize(value);
+            const list = asList(value);
+            if (list)
+                return this.listParameterSize(list);
             if (Array.isArray(value))
                 return this.tupleParameterSize(value);
             if (isTypedArray(value))
@@ -773,44 +810,51 @@
             throw new TypeError(`Unsupported WebFront parameter type '${typeof value}'`);
         }
 
-        /// The shape, as the decoder computes it, of a value about to be encoded as a list element.
+        /// The shape, as the decoder computes it, of a value about to be encoded as a list element at `depth` levels of nesting.
         valueShape(value, depth = 0) {
+            if (value === null || value === undefined)
+                return noShape;
             switch (typeof value) {
             case "boolean":
-                return "b";
+                return {k: "b"};
             case "number":
-                return "n";
+                return {k: "n"};
             case "string":
-                return "s";
+                return {k: "s"};
             }
-            if (value instanceof WebFrontList)
-                return "L";
-            if (Array.isArray(value)) {
-                // Counted while descending: an array nested thousands deep is refused at the limit, not after exhausting the stack.
+            const list = asList(value);
+            if (list) {
+                // Counted while descending: a nesting thousands deep is refused at the limit, not after exhausting the stack.
                 if (depth >= maxListTupleDepth)
-                    throw new TypeError(`WebFront list elements nest tuples at most ${maxListTupleDepth} deep`);
-                return `(${value.map(element => this.valueShape(element, depth + 1)).join(",")})`;
+                    throw tooDeep();
+                return this.listShape(list, depth + 1);
+            }
+            if (Array.isArray(value)) {
+                if (depth >= maxListTupleDepth)
+                    throw tooDeep();
+                return {k: "(", f: value.map(element => this.valueShape(element, depth + 1))};
             }
             if (isTypedArray(value) && arrayTypes.has(value.constructor))
-                return `a${arrayTypes.get(value.constructor).code}`;
+                return {k: "a", c: arrayTypes.get(value.constructor).code};
             throw new TypeError(`Unsupported WebFront parameter type '${typeof value}'`);
         }
 
-        /// The encoded size of a list, after checking that its elements have one shape and hold no list.
+        /// The shape of a list whose elements are at `depth` levels of nesting, after checking that they agree.
+        listShape(list, depth = 0) {
+            let shape = noShape;
+            for (const item of list.items) {
+                shape = unifyShapes(shape, this.valueShape(item, depth));
+                if (!shape)
+                    throw new TypeError("WebFront list elements are not of one type");
+            }
+            return list.items.length === 0 ? {k: "["} : {k: "[", e: shape};
+        }
+
+        /// The encoded size of a list, after checking that its elements have shapes that agree.
         listParameterSize(list) {
             if (list.items.length > 0xffffffff)
                 throw new RangeError("WebFront lists cannot exceed 4294967295 elements");
-            let shape = null;
-            for (const item of list.items) {
-                const itemShape = this.valueShape(item);
-                requireListElementShape(itemShape);
-                if (itemShape === "n" || itemShape === "b")
-                    throw new TypeError("A WebFront list holds strings, typed arrays or tuples: send numbers as a typed array");
-                if (shape === null)
-                    shape = itemShape;
-                else if (itemShape !== shape)
-                    throw new TypeError("WebFront list elements are not of one type");
-            }
+            this.listShape(list);
             return 5 + list.items.reduce((size, item) => size + this.parameterSize(item), 0);
         }
 
@@ -829,6 +873,10 @@
         }
 
         encodeParameter(value, view, offset) {
+            if (value === null || value === undefined) {
+                view.setUint8(offset, ParamType.undefined);
+                return 1;
+            }
             switch (typeof value) {
             case "boolean":
                 view.setUint8(offset, value ? ParamType.booleanTrue : ParamType.booleanFalse);
@@ -865,8 +913,9 @@
 
         /// Writes a list, tuple or typed array and returns the bytes written.
         encodeObject(value, view, offset) {
-            if (value instanceof WebFrontList)
-                return this.encodeList(value, view, offset);
+            const list = asList(value);
+            if (list)
+                return this.encodeList(list, view, offset);
             if (Array.isArray(value))
                 return this.encodeTuple(value, view, offset);
             if (isTypedArray(value))

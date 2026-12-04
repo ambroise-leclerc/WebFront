@@ -33,7 +33,7 @@ int main() {
 **Not the development path:** hand-written HTML and classic `<script>` JavaScript served through
 `WebFrontConfig::documentRoot`. It runs, but `wf`, the type check, the specs and `wf embed` do not apply to it, and it is
 not how the interface is shipped. An application that serves a document root without the developer environment prints one
-line on stderr at its first `show()` saying so. Only [scalars, strings, tuples, typed arrays, bitsets and lists](../README.md#contracts-and-limitations)
+line on stderr at its first `show()` saying so. Only [scalars, strings, tuples, typed arrays, bitsets and standard containers](BRIDGE_TYPES.md)
 cross the bridge.
 
 ### A callback that acts checks its caller

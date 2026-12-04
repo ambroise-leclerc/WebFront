@@ -32,7 +32,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <exception>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -41,12 +43,15 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <variant>
 #include <vector>
 
 using namespace std;
@@ -539,6 +544,72 @@ private:
             };
         });
         webFront->cppFunction("heterogeneousList", [](const vector<string>&) { });
+        registerContainerCallbacks();
+    }
+
+    using Series = map<string, vector<optional<double>>>;
+    using Choice = variant<monostate, double, string>;
+
+    /// The containers of the standard library in both directions (#757): each callback gives back what it received.
+    void registerContainerCallbacks() {
+        webFront->cppFunction("seriesEcho", [](const Series& value) {
+            return value;
+        });
+        webFront->cppFunction("tableEcho", [](const vector<vector<string>>& value) {
+            return value;
+        });
+        webFront->cppFunction("setEcho", [](const set<string>& value) {
+            return value;
+        });
+        webFront->cppFunction("dequeEcho", [](const deque<int32_t>& value) {
+            return value;
+        });
+        webFront->cppFunction("flagsEcho", [](const vector<bool>& value) {
+            return value;
+        });
+        webFront->cppFunction("multimapEcho", [](const multimap<int, string>& value) {
+            return value;
+        });
+        webFront->cppFunction("optionalEcho", [](const optional<string>& value) {
+            return value;
+        });
+        webFront->cppFunction("choiceEcho", [](const Choice& value) {
+            return value;
+        });
+        webFront->cppFunction("expectedFromCpp", [](bool succeed) {
+            return succeed ? expected<vector<int32_t>, string>{vector<int32_t>{1, 2, 3}} : expected<vector<int32_t>, string>{unexpect, "refused"};
+        });
+        webFront->cppFunction("priorityFromCpp", [] {
+            priority_queue<int32_t> queue;
+            for (const int32_t value : {2, 9, 4})
+                queue.push(value);
+            return queue;
+        });
+    }
+
+    /// C++ -> JavaScript: a map of lists of optional numbers and a set as arguments and as results of the browser's callback.
+    Task checkContainers(TestWF::UI ui) {
+        bool passed = false;
+        try {
+            const Series series{
+                {"a", {1.5, nullopt}},
+                {"b",             {}}
+            };
+            const set<string> names{"x", "y"};
+            const auto        echoedSeries      = co_await ui.jsFunctionSender<Series>("webfrontTests.seriesEcho")(series);
+            const auto        echoedNames       = co_await ui.jsFunctionSender<set<string>>("webfrontTests.setEcho")(names);
+            const auto        absent            = co_await ui.jsFunctionSender<optional<string>>("webfrontTests.nullValue")();
+            bool              duplicateRejected = false;
+            try {
+                co_await ui.jsFunctionSender<set<string>>("webfrontTests.duplicateKeys")();
+            } catch (const runtime_error&) {
+                duplicateRejected = true;
+            }
+            passed = echoedSeries == series && echoedNames == names && !absent.has_value() && duplicateRejected;
+        } catch (const exception& error) {
+            log::error("Container checks failed: {}", error.what());
+        }
+        ui.jsFunction("webfrontTests.containerChecksFinished")(passed);
     }
 
     /// "<code>|<message>" of the BridgeError that the browser function `name` raises, called with `argument` if any, or
@@ -1006,6 +1077,7 @@ private:
         startBitsetFutureChecks(requireUI());
         webFront->spawn(checkBitsetResults(requireUI()));
         webFront->spawn(checkLists(requireUI()));
+        webFront->spawn(checkContainers(requireUI()));
         webFront->spawn(checkErrorCodes(requireUI()));
         cancelledTask = requireUI().spawn(awaitCancelledSender(requireUI()));
         requireUI().jsFunction("webfrontTests.receiveFromCpp")(cppToJsToken);
