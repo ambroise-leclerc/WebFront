@@ -146,6 +146,7 @@ The MCP column is the `operation` and `arguments` of the `webfront.start` tool, 
 | `wf install react@19.3.1` | `install`, `{"package": "react@19.3.1"}` | `install` |
 | `wf restore` | `restore` | `restore` |
 | `wf dev ui/main.ts` | `preview`, `{"entry": "ui/main.ts"}`, after each edit | `preview` |
+| `wf bindings` (after changing what C++ registers) | `bindings`, `{}` | `bindings` |
 | `wf check` | `check` | `check` |
 | `wf test [pattern]` | `test`, `{"pattern": "text"}` | `test` |
 | `wf build [entry]` | `build`, `{"entry": "ui/main.ts"}` | `build` |

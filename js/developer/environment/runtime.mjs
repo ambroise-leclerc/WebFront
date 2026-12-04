@@ -23,6 +23,7 @@ import {createWorkspace, isManaged, layoutState, State} from './workspace.mjs';
 import {prepareInspectors} from './inspector-host.mjs';
 import {interfaceTarget} from './inspector-bridge.mjs';
 import {connectAutomation as connectAgent, clipText, automationHelp, onAutomationNotice} from './automation.mjs';
+import {writeBindings, checkBindings} from './bindings.mjs';
 import {ls, cat, tree, mounts, fileCommandHelp, withheld, withheldReason} from './files.mjs';
 import {dependencyTree, why as whyInstalled, info as packageInfo} from './dependencies.mjs';
 
@@ -147,6 +148,13 @@ async function embed(args, {bridge, signal}) {
     return `${syncNotice(project)}Generated ${output}. Use webfront::fs::${className} and recompile the application.`;
 }
 
+// wf bindings: the declarations of the application's C++ functions, written into the project.
+async function bindings(args, {bridge, signal}) {
+    if (args.length) throw new Error(`Usage: ${usage.bindings}`);
+    const project = await loadProject(bridge);
+    return syncNotice(project) + await writeBindings(bridge, project.manifest, signal);
+}
+
 // The compiler reads the package files it resolves, on demand, instead of the whole locked graph.
 async function compileScript(bridge, lock, entry, signal) {
     const files = await buildInWorker(bridge, {type: 'script', entry, lock}, signal);
@@ -206,13 +214,14 @@ const checkWorker = () => new Worker(new URL('./typecheck-worker.mjs', import.me
 async function check(args, {bridge, signal, write = () => {}, createWorker = checkWorker, deadline, snapshotBounds, onDiagnostics}) {
     const {timeout} = parseCheckOptions(args);
     const project = await loadManifest(bridge);
+    const bindingsNotice = await checkBindings(bridge, project.manifest);
     const [typescript] = typescriptPackage(project.lock);
     const host = checkHost(bridge);
     const outcome = await runWorker({createWorker, host, signal, timeout: secondsLeft(runDeadline(timeout, deadline)), write,
         message: {lock: project.lock, typescript, entries: Object.values(project.manifest.entries ?? {}), bounds: snapshotBounds}});
     await host.stop();
     onDiagnostics?.(outcome.diagnostics ?? []);
-    return syncNotice(project) + runResult('Type check', outcome, host.publications);
+    return syncNotice(project) + bindingsNotice + runResult('Type check', outcome, host.publications);
 }
 
 // Milliseconds before each new attempt to empty the directory of a finished run; the last attempt is not followed by a wait.
@@ -309,7 +318,7 @@ const usage = {
     init: 'wf init [name]', create: 'wf create <starter> [directory]', install: 'wf install [--update] [<package>[@range] ...]',
     restore: 'wf restore [--offline]', run: 'wf run [--timeout <seconds>] <script> [args...]',
     exec: 'wf exec [--timeout <seconds>] <package>[:<entry>] [args...]', check: 'wf check [--timeout <seconds>]',
-    test: 'wf test [--timeout <seconds>] [pattern]', list: 'wf list [--tree]', why: 'wf why <package>', info: 'wf info <package>', build: 'wf build [entry.tsx|name]', dev: 'wf dev [entry.tsx|name]',
+    test: 'wf test [--timeout <seconds>] [pattern]', bindings: 'wf bindings', list: 'wf list [--tree]', why: 'wf why <package>', info: 'wf info <package>', build: 'wf build [entry.tsx|name]', dev: 'wf dev [entry.tsx|name]',
     preview: 'wf preview [entry.tsx|name]', embed: 'wf embed <provider> | <entry.tsx> --output <Provider.hpp>',
     help: 'wf help [command|agents]'};
 // What a command does, in one or two lines, for wf help <command>.
@@ -330,6 +339,7 @@ const purposes = {
     dev: 'Compiles a TypeScript/TSX entry (ui/main.tsx), shows the interface in the window and rebuilds on every save. Escape or the Stop button stops it.',
     preview: 'Compiles an entry once and shows the interface in the window.',
     embed: 'Compiles an entry and packages it as a C++ header for the distributed application.',
+    bindings: 'Writes the TypeScript declarations of the C++ functions of this application (ui/webfront-bindings.d.ts, or "bindings" of the manifest); wf check refuses a stale copy.',
     help: 'Lists the commands, describes one, or with agents gives the sequence for an agent.'};
 // The first thing an agent must learn: the model, the sequence, and that it can run the commands itself (docs/DEVELOPING_WITH_AGENTS.md).
 const agentsHelp = config => `A WebFront application is C++ with a TypeScript/TSX interface in ui/, developed with wf dev.
@@ -339,6 +349,7 @@ New interface, in order:
   wf install <package>          only for the npm packages the interface imports
   wf dev ui/main.ts             rebuilds on every save; wf preview builds once
   wf check, wf test, wf embed <entry> --output generated/AppUI.hpp
+  wf bindings            after changing what C++ registers: types webFront.cppFunction for wf check
 An agent runs these itself, through MCP, once the application has called webfront::automation::enableAutomation:
 the application prints its MCP URL (http://127.0.0.1:PORT/mcp) and the path of its private mcp.json, which holds the URL
 and the Bearer token for the MCP client; never copy that file or its token into the project.
@@ -363,7 +374,7 @@ function help([topic, ...extra] = [], {config} = {}) {
     return Object.values(usage).join('\n') + '\nAgents: wf help agents (the sequence, and how to run wf through MCP).' +
         '\nEscape or the Stop button interrupts a command. No system shell is exposed.' + automationHelp();
 }
-const commands = {init, create, install: installCommand, restore: restoreCommand, run, exec, check, test, build, dev, preview, embed, list, why, info, help};
+const commands = {init, create, install: installCommand, restore: restoreCommand, run, exec, check, test, build, dev, preview, embed, bindings, list, why, info, help};
 
 let executionToken = null, executionCount = 0, automationActive = false, cppActive = 0;
 export async function exclusive(context, action, {settlesOnAbort = false} = {}) {
@@ -409,7 +420,7 @@ export async function execute(args, context) {
 }
 
 /** Automation operations this environment runs beyond the 0.6.3 set; the native owner refuses a grant it does not list. */
-export const automationOperations = ['call', 'init', 'create', 'install', 'restore', 'embed', 'list', 'why', 'info'];
+export const automationOperations = ['call', 'init', 'create', 'install', 'restore', 'embed', 'list', 'why', 'info', 'bindings'];
 // The launcher's native configuration has no starters: they come from the environment's own manifest, as in the terminal.
 export const connectAutomation = ({environment, ...context}) => connectAgent({...context, run:runNonInteractive, exclusive,
     config:{...context.config, starters:pinnedStarters(environment, new URL(context.config.environment, location.href))}});

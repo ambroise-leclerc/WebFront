@@ -33,10 +33,13 @@ const exactVersion = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const rangeShape = /^[0-9A-Za-z.+\-^~<>=*| ]{1,128}$/;
 const label = /^[A-Za-z0-9][A-Za-z0-9:_.-]{0,63}$/;
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const keys = ['format', 'name', 'version', 'dependencies', 'registry', 'scripts', 'entries', 'providers', 'test', 'permissions', 'developer'];
+const keys = ['format', 'name', 'version', 'dependencies', 'registry', 'scripts', 'entries', 'providers', 'test', 'permissions', 'developer', 'bindings'];
 const permissionKeys = ['files', 'publish', 'fetch'];
 
 const fail = message => { throw new Error(`${manifestPath}: ${message}`); };
+
+/** Where wf bindings writes the declarations of the C++ functions when the manifest names no "bindings". */
+export const defaultBindingsPath = 'ui/webfront-bindings.d.ts';
 
 function requireObject(value, where) {
     if (!isPlainObject(value)) fail(`${where} must be an object`);
@@ -165,6 +168,12 @@ function checkDeveloper(value) {
     return developer;
 }
 
+function checkBindings(value) {
+    const path = projectPath(value, 'bindings');
+    if (!path.endsWith('.d.ts')) fail('bindings must be a .d.ts file');
+    return path;
+}
+
 function checkIdentity(manifest) {
     if (typeof manifest.name !== 'string' || !npmName.test(manifest.name)) fail('name must be a lower-case npm package name');
     if (typeof manifest.version !== 'string' || !exactVersion.test(manifest.version)) fail('version must be a semantic version');
@@ -194,6 +203,7 @@ export function validateManifest(manifest) {
         ...(manifest.test === undefined ? {} : {test: checkTest(manifest.test)}),
         ...(manifest.permissions === undefined ? {} : {permissions: checkPermissions(manifest.permissions)}),
         ...(manifest.developer === undefined ? {} : {developer: checkDeveloper(manifest.developer)}),
+        ...(manifest.bindings === undefined ? {} : {bindings: checkBindings(manifest.bindings)}),
     };
 }
 

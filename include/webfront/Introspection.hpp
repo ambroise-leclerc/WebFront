@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <source_location>
 #include <stdexcept>
@@ -88,6 +89,21 @@ template <typename Element>
         return std::is_signed_v<E> ? "Int32Array" : "Uint32Array";
     else
         return std::is_signed_v<E> ? "BigInt64Array" : "BigUint64Array";
+}
+
+/// `text` as a TypeScript string literal.
+[[nodiscard]] inline std::string quoted(std::string_view text) {
+    std::string literal = "\"";
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (character == '"' || character == '\\')
+            literal += std::string{'\\', character};
+        else if (byte < 0x20 || byte == 0x7f)
+            literal += std::format("\\x{:02x}", byte);
+        else
+            literal += character;
+    }
+    return literal + '"';
 }
 
 /// The members of a union, in parentheses when it is the element of an array.
@@ -163,43 +179,58 @@ template <typename T>
     return detail::typescriptName<T>();
 }
 
+/// The TypeScript declaration of one described structure, as a function that carries it needs it.
+struct StructureDeclaration {
+    std::string     name;
+    std::type_index type;
+    std::string     text;  // "/** bounds */\ntype Name = [...];\n", without `export`
+};
+
 namespace detail {
-/// Appends the declarations of the described structures that T is or holds, each once and after those it names.
+/// Appends the declarations of the described structures that T is or holds, each type once and after those it names.
 template <typename T>
-void declareStructures(std::map<std::string, std::type_index>& declared, std::string& text) {
+void declareStructures(std::vector<StructureDeclaration>& declared) {
     using U = std::remove_cvref_t<T>;
     if constexpr (bridge::described<U>) {
-        const auto [known, inserted] = declared.try_emplace(std::string{bridge::structName<U>()}, std::type_index(typeid(U)));
-        if (!inserted) {
-            if (known->second != std::type_index(typeid(U)))
-                throw std::logic_error("Two described structures are named " + known->first + ": give each its own name");
-            return;
-        }
-        std::string fields, bounds;
+        const std::string     name{bridge::structName<U>()};
+        const std::type_index type{typeid(U)};
+        for (const auto& known : declared)
+            if (known.type == type)
+                return;
+        std::vector<StructureDeclaration> held;
+        std::string                       fields, bounds;
         bridge::forEachMember<U>([&](const auto& member) {
             using Value = std::remove_cvref_t<decltype(std::declval<U&>().*(member.pointer))>;
-            declareStructures<Value>(declared, text);
+            declareStructures<Value>(declared);
             fields += (fields.empty() ? "" : ", ") + std::string(member.name) + ": " + typescriptName<Value>();
             if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
                 bounds += (bounds.empty() ? "" : "; ") + std::string(member.name) + ": " + std::format("{} to {}", member.min, member.max);
         });
-        text += (bounds.empty() ? std::string{} : "/** " + bounds + " */\n") + "export type " + std::string{bridge::structName<U>()} + " = [" + fields + "];\n";
+        declared.push_back({name, type, (bounds.empty() ? std::string{} : "/** " + bounds + " */\n") + "type " + name + " = [" + fields + "];\n"});
     } else if constexpr (msg::is_variant_v<U>) {
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (declareStructures<std::variant_alternative_t<I, U>>(declared, text), ...);
+            (declareStructures<std::variant_alternative_t<I, U>>(declared), ...);
         }(std::make_index_sequence<std::variant_size_v<U>>{});
     } else if constexpr (msg::is_expected_v<U>) {
         if constexpr (!std::is_void_v<typename U::value_type>)
-            declareStructures<typename U::value_type>(declared, text);
-        declareStructures<typename U::error_type>(declared, text);
+            declareStructures<typename U::value_type>(declared);
+        declareStructures<typename U::error_type>(declared);
     } else if constexpr (requires { typename U::value_type; }) {
         if constexpr (!std::same_as<std::remove_cvref_t<typename U::value_type>, U>)
-            declareStructures<typename U::value_type>(declared, text);
+            declareStructures<typename U::value_type>(declared);
     } else if constexpr (requires { std::tuple_size<U>::value; }) {
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (declareStructures<std::tuple_element_t<I, U>>(declared, text), ...);
+            (declareStructures<std::tuple_element_t<I, U>>(declared), ...);
         }(std::make_index_sequence<std::tuple_size_v<U>>{});
     }
+}
+
+/// Refuses two structures of different types under one name.
+inline void requireDistinctNames(const std::vector<StructureDeclaration>& declared) {
+    std::map<std::string, std::type_index> names;
+    for (const auto& structure : declared)
+        if (names.try_emplace(structure.name, structure.type).first->second != structure.type)
+            throw std::logic_error("Two described structures are named " + structure.name + ": give each its own name");
 }
 }  // namespace detail
 
@@ -214,15 +245,21 @@ void declareStructures(std::map<std::string, std::type_index>& declared, std::st
 template <typename... T>
     requires(bridge::described<T> && ...)
 [[nodiscard]] std::string typescriptDeclaration() {
-    std::map<std::string, std::type_index> declared;
-    std::string                            text;
-    (detail::declareStructures<T>(declared, text), ...);
+    std::vector<StructureDeclaration> declared;
+    (detail::declareStructures<T>(declared), ...);
+    detail::requireDistinctNames(declared);
+    std::string text;
+    for (const auto& structure : declared) {
+        // After the comment of the bounds, when there is one.
+        const auto line = structure.text.starts_with("/**") ? structure.text.find('\n') + 1 : 0;
+        text           += structure.text.substr(0, line) + "export " + structure.text.substr(line);
+    }
     return text;
 }
 
 /// The signature of a function as a page declares it: `(a: number, b: string) => Promise<string>`. A call from JavaScript
 /// always returns a Promise, also for a function that returns nothing.
-[[nodiscard]] inline std::string typescriptSignature(const std::vector<std::string>& parameters, std::string_view result) {
+[[nodiscard]] inline std::string typescriptWholeSignature(const std::vector<std::string>& parameters, std::string_view result) {
     std::string text = "(";
     for (std::size_t i = 0; i < parameters.size(); ++i) {
         if (i != 0)
@@ -233,7 +270,12 @@ template <typename... T>
             text += std::to_string(i / 26);
         text += ": " + parameters[i];
     }
-    return boundedText(text + ") => Promise<" + std::string(result) + ">", maxSignatureBytes);
+    return text + ") => Promise<" + std::string(result) + ">";
+}
+
+/// typescriptWholeSignature(), cut to what the inspectors show.
+[[nodiscard]] inline std::string typescriptSignature(const std::vector<std::string>& parameters, std::string_view result) {
+    return boundedText(typescriptWholeSignature(parameters, result), maxSignatureBytes);
 }
 
 // --- Numbers of a page -----------------------------------------------------------------------------------------
@@ -309,6 +351,9 @@ struct FunctionRecord {
     bool                        takesCaller = false;  // its first parameter is the calling UI
     bool                        deferred    = false;  // it returns a sender (a ResultTask): the answer comes when it completes
     std::shared_ptr<TimingGate> gate;
+    // For the declarations written for the page (wf bindings): set before the record is published, read only afterwards.
+    std::string                       wholeSignature;
+    std::vector<StructureDeclaration> structures;
 
     std::atomic<std::uint64_t> calls{0};
     std::atomic<std::uint64_t> failures{0};
@@ -520,6 +565,55 @@ public:
         for (const auto& record : alive(0))
             functions.push_back(snapshot(*record));
         return functions;
+    }
+
+    /**
+     * The TypeScript declarations of the functions registered now, for the page's own project (`wf bindings`): the
+     * structures they carry, `interface CppFunctions`, `interface SpaceFunctions` and the type of `webFront`. The text
+     * depends only on what is registered: names are sorted, and nothing of the run (date, order, place) is written.
+     * The functions of WebFront (`webfront.*`) are left out. Throws std::logic_error for two structures of one name.
+     */
+    [[nodiscard]] std::string bindings() const {
+        std::map<std::string, std::set<std::string>> functions, spaces;
+        std::vector<StructureDeclaration>            structures;
+        for (const auto& record : alive(0)) {
+            if (record->name.starts_with("webfront."))
+                continue;
+            (record->scope.empty() ? functions : spaces)[record->name].insert(record->wholeSignature);
+            for (const auto& structure : record->structures)
+                if (std::ranges::none_of(structures, [&](const auto& known) {
+                        return known.type == structure.type;
+                    }))
+                    structures.push_back(structure);
+        }
+        detail::requireDistinctNames(structures);
+        std::ranges::sort(structures, {}, &StructureDeclaration::name);
+
+        std::string text = "// Written by `wf bindings` from the C++ functions the application registers. Do not edit.\n";
+        for (const auto& structure : structures)
+            text += "\n" + structure.text;
+        const auto writeTable = [&text](std::string_view name, const auto& entries) {
+            text += "\ninterface " + std::string(name) + " {\n";
+            for (const auto& [function, signatures] : entries) {
+                std::string type;
+                for (const auto& signature : signatures)  // spaces may register one name with several signatures
+                    type += (type.empty() ? "" : " | ") + (signatures.size() == 1 ? signature : "(" + signature + ")");
+                text += "    " + detail::quoted(function) + ": " + type + ";\n";
+            }
+            text += "}\n";
+        };
+        writeTable("CppFunctions", functions);
+        if (!spaces.empty())
+            writeTable("SpaceFunctions", spaces);
+        text += "\ninterface WebFrontBridge {\n"
+                "    readonly ready: Promise<void>;\n"
+                "    cppFunction<K extends keyof CppFunctions>(name: K): CppFunctions[K];\n";
+        if (!spaces.empty())
+            text += "    cppFunction<K extends keyof SpaceFunctions>(name: K): SpaceFunctions[K];\n";
+        text += "    list<T>(items: T[]): T[];\n"
+                "}\n"
+                "\ndeclare const webFront: WebFrontBridge;\n";
+        return text;
     }
 
     /// The function registered under that name (and in that space), if it still is.

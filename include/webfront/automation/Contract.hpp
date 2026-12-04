@@ -18,7 +18,7 @@ inline constexpr std::string_view contractSource = R"JSON({
  "type":"object","additionalProperties":false,"required":["session","operation"],
  "properties":{
    "session":{"type":"string","minLength":1},
-   "operation":{"type":"string","enum":["check","build","test","preview","inspect","click","fill","call","init","create","install","restore","embed","list","why","info"]},
+   "operation":{"type":"string","enum":["check","build","test","preview","inspect","click","fill","call","init","create","install","restore","embed","list","why","info","bindings"]},
    "arguments":{"type":"object","additionalProperties":false,"properties":{
      "entry":{"type":"string","maxLength":4096,"description":"Project-relative path or manifest entry; no leading option or path traversal."},
      "pattern":{"type":"string","maxLength":4096,"description":"Spec name substring, never a command option."},
@@ -62,7 +62,8 @@ inline constexpr std::string_view contractSource = R"JSON({
    "embed":{"permission":"embed","since":"0.6.4","arguments":["provider","entry","output"],"required":[]},
    "list":{"permission":"packages","since":"1.2.1","arguments":[],"required":[]},
    "why":{"permission":"packages","since":"1.2.1","arguments":["package"],"required":["package"]},
-   "info":{"permission":"packages","since":"1.2.1","arguments":["package"],"required":["package"]}
+   "info":{"permission":"packages","since":"1.2.1","arguments":["package"],"required":["package"]},
+   "bindings":{"permission":"bindings","since":"1.3.1","arguments":[],"required":[]}
  },
  "x-webfront-state":{"permission":"state","tools":"webfront.state.*"}
 })JSON";

@@ -439,11 +439,18 @@ struct DeferredTypescript {
         else
             return "unknown";
     }
+    static void declare(std::vector<inspect::StructureDeclaration>& structures) {
+        if constexpr (requires { typename deferred_value_t<Sender>::type; })
+            inspect::detail::declareStructures<typename deferred_value_t<Sender>::type>(structures);
+    }
 };
 template <typename Result, typename Environment>
 struct DeferredTypescript<networking::ex::task<Result, Environment>> {
     static std::string name() {
         return inspect::typescriptType<Result>();
+    }
+    static void declare(std::vector<inspect::StructureDeclaration>& structures) {
+        inspect::detail::declareStructures<Result>(structures);
     }
 };
 
@@ -1527,7 +1534,14 @@ private:
                 result = detail::DeferredTypescript<std::remove_cvref_t<R>>::name();
             else
                 result = inspect::typescriptType<R>();
-            return functionRegistry->prepare(functionName, inspect::typescriptSignature(parameters, result), caller, deferred, location, scope);
+            auto record = functionRegistry->prepare(functionName, inspect::typescriptSignature(parameters, result), caller, deferred, location, scope);
+            record->wholeSignature = inspect::typescriptWholeSignature(parameters, result);
+            (inspect::detail::declareStructures<Args>(record->structures), ...);
+            if constexpr (deferred)
+                detail::DeferredTypescript<std::remove_cvref_t<R>>::declare(record->structures);
+            else
+                inspect::detail::declareStructures<R>(record->structures);
+            return record;
         } else {
             return nullptr;
         }

@@ -211,7 +211,7 @@ export function createAutomationRunner({run, exclusive, context, inspector, onSt
                         result = await exclusive(context, async () => ({exitCode:0, output:'', report:null,
                             data:request.operation === 'inspect' ? inspector.inspect() : inspector.action(request.operation,args)}));
                     } else {
-                        if (!['check','build','test','preview','init','create','install','restore','embed','list','why','info'].includes(request.operation)) throw new Error('Unknown automation operation');
+                        if (!['check','build','test','preview','init','create','install','restore','embed','list','why','info','bindings'].includes(request.operation)) throw new Error('Unknown automation operation');
                         const argv = [request.operation];
                         // The packages as the inspectors' panel shows them: the graph under the manifest's roots, read from the lock.
                         if (request.operation === 'list') argv.push('--tree');

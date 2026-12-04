@@ -315,6 +315,11 @@ private:
                 admit(ui);
                 return functions->page(after, count, inspect::responseBudget<Policy>);
             });
+        // The TypeScript declarations of those functions, which `wf bindings` writes into the project.
+        this->template reservedCppFunction<std::string, Caller>("webfront.inspector.bindings", [functions = this->inspectedFunctions()](Caller ui) {
+            admit(ui);
+            return functions->bindings();
+        });
         this->template reservedCppFunction<inspect::JsFunctionPage, Caller, double, double>(
             "webfront.inspector.jsFunctions",
             [calls = this->inspectedJsCalls()](Caller ui, double after, double count) {

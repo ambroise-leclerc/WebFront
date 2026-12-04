@@ -6,6 +6,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 1.6 | 2026-11-28 | Acceptée | Ambroise Leclerc | Intégration de l'épique #677 : les stories #678 à #686 sont fusionnées dans `develop` avec leurs tests (unitaires, encodage des nœuds, Jasmine et `DeveloperBrowserIntegration`) ; `MinimalCoreAssets` est inchangé. La décision et ses versions 1.0 à 1.5 sont acceptées, avec la version 1.7 de l'ADR-016 qu'elle propose. | [#687](https://github.com/ambroise-leclerc/WebFront/pull/687), [#688](https://github.com/ambroise-leclerc/WebFront/pull/688), [#692](https://github.com/ambroise-leclerc/WebFront/pull/692), [#697](https://github.com/ambroise-leclerc/WebFront/pull/697), [#698](https://github.com/ambroise-leclerc/WebFront/pull/698), [#699](https://github.com/ambroise-leclerc/WebFront/pull/699), [#700](https://github.com/ambroise-leclerc/WebFront/pull/700), [#701](https://github.com/ambroise-leclerc/WebFront/pull/701), [#704](https://github.com/ambroise-leclerc/WebFront/pull/704), [#705](https://github.com/ambroise-leclerc/WebFront/pull/705) |
 | 1.7 | 2026-12-04 | Proposée | Ambroise Leclerc | Les observateurs rendent chaque conteneur de la bibliothèque standard (#757) : plages sans taille connue (`std::forward_list`, comptées en les parcourant), adaptateurs lus par leur conteneur, `std::mdspan`, pointeurs intelligents et `std::reference_wrapper` (genre `optional`), `std::expected` (genre `variant`), `std::atomic` (genre de sa valeur), `std::filesystem::path` (genre `string`). Le vocabulaire des genres ne change pas. | Branche `757-std-containers` |
+| 1.8 | 2026-12-04 | Proposée | Ambroise Leclerc | Le registre des fonctions C++ est la source du contrat de la page (#755) : `webfront.inspector.bindings`, `wf bindings`, contrôle de péremption par `wf check` et opération d’automatisation sous le grant `bindings` | — |
 | 1.5 | 2026-11-28 | Proposée | Ambroise Leclerc | État du pont dans la page (#684, section 8) : sonde `probe` de `WebFront.js`, posée seulement pendant qu'un inspecteur lit ; moniteur de la page hôte, qui suit le pont de l'interface ; relais `webfront.inspector.bridgeSource`, `publishBridge` et `bridge`, sous la règle d'accès de la section 2, où la page ne publie que pendant qu'un panneau détaché lit (bail de 15 s) ; état borné à 256 lignes de textes de 256 octets, pour 16 pages au plus. | À renseigner après intégration. |
 | 1.4 | 2026-11-28 | Proposée | Ambroise Leclerc | Outils MCP (#685) : la section 10 fixe les dix outils `webfront.state.*` sous le grant `state`, servis nativement et sans exécution ; lectures seules (ni `write`, ni préférences, ni fenêtres) ; une mémoire des observateurs propre à ces lectures, que `fold` et `reset` gèrent sans toucher l'application ni un panneau ; mêmes bornes que les pages ; refus aux codes `webfront.inspector.*` ; les packages passent par les opérations `list`, `why` et `info` de l'environnement, sous le grant `packages`. | Issue #685. |
 | 1.3 | 2026-11-27 | Proposée | Ambroise Leclerc | Observateurs (#682) : précisions de la section « Précisions des observateurs » (6 bis) — `fold` répond par une page vide, `limits` par six nombres, la source propriétaire reçoit son état, le mutateur reçoit le texte déjà validé, un parent signalé « enfants modifiés » perd ses enfants en mémoire, la mémoire de 10 000 nœuds se compte par connexion et par observateur, `maxWriteTextBytes` tient compte de l'en-tête réel du texte, un formateur écrit pour `std::format_context` est accepté. | À renseigner après intégration. |
@@ -942,6 +943,22 @@ réseau ni écriture, et demandent l'environnement 1.2.1. Le grant est distinct 
 restent utilisables avec un environnement épinglé plus ancien.
 
 L'état du pont dans la page (#684) n'a pas d'outil : il n'est pas dans le périmètre de #685.
+
+## Déclarations TypeScript depuis le registre (1.8, #755)
+
+Le registre des fonctions C++ (section 7) est la source du contrat TypeScript de la page. Il garde, pour chaque
+enregistrement, la signature entière et les déclarations des structures décrites qu'elle porte. La fonction réservée
+`webfront.inspector.bindings` rend le texte du `.d.ts`, sous la même admission que les autres pages d'inspecteur ; elle
+n'existe pas en distribution. Le texte ne dépend que de ce qui est enregistré : noms triés, ni date ni emplacement. Les
+fonctions `webfront.*` en sont exclues, et les fonctions des espaces ont leur table `SpaceFunctions`, qui ne contient
+que les espaces vivants au moment de l'écriture.
+
+`wf bindings` écrit ce texte dans le fichier `"bindings"` du manifeste (`ui/webfront-bindings.d.ts` par défaut) ;
+`wf check` refuse un fichier différent du registre, et un fichier absent que le manifeste nomme. Quand l'application ne
+peut pas être interrogée (page non admise, bibliothèque antérieure), `wf check` le signale et continue.
+
+La table des fonctions JavaScript que C++ appelle n'en fait pas partie : le registre ne connaît d'elles que le nom, et
+seulement après un appel. Les déclarer demande une API C++ explicite, laissée à une issue de suivi.
 
 ## Options écartées
 
