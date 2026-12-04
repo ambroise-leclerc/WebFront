@@ -19,6 +19,11 @@ export async function use(): Promise<void> {
     const either: WebFrontCall<(a: string) => Promise<void>> & WebFrontCall<(a: number) => Promise<void>> = async () => {};
     void either('a');
     void either(1);
+    const numbers: WebFrontInput<Int32Array>[] = [new Int32Array(1), webFront.list([1, 2]), [1, 2]];
+    // @ts-expect-error a list of strings is not a list of numbers
+    const texts: WebFrontInput<Int32Array> = webFront.list(['a']);
+    void numbers;
+    void texts;
     void names;
     void unique;
     void entries;

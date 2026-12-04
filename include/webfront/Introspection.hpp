@@ -616,7 +616,8 @@ public:
                 "    readonly [webFrontList]: T;\n"
                 "}\n"
                 "\ntype WebFrontEntries<E> = E extends readonly [infer K, infer V] ? ReadonlyMap<WebFrontInput<K>, WebFrontInput<V>> : never;\n"
-                "\ntype WebFrontInput<T> = T extends ArrayBufferView ? T\n"
+                "\ntype WebFrontInput<T> = T extends ArrayBufferView\n"
+                "    ? T | (T extends { readonly [index: number]: infer E } ? WebFrontList<E> | readonly E[] : never)\n"
                 "    : T extends readonly unknown[]\n"
                 "        ? { [K in keyof T]: WebFrontInput<T[K]> }\n"
                 "            | (number extends T[\"length\"]\n"
@@ -624,14 +625,18 @@ public:
                 "                : never)\n"
                 "        : T;\n"
                 "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n";
-        text += "\ninterface WebFrontBridge {\n"
-                "    readonly ready: Promise<void>;\n"
-                "    cppFunction<K extends keyof CppFunctions>(name: K): CppFunctions[K];\n";
+        // A page of a space sees its functions before the application's: it states so by the type it gives webFront.
         if (!spaces.empty())
-            text += "    cppFunction<K extends keyof SpaceFunctions>(name: K): SpaceFunctions[K];\n";
-        text += "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
-                "}\n"
-                "\ndeclare const webFront: WebFrontBridge;\n";
+            text += "\ntype SpacePageFunctions = SpaceFunctions & Omit<CppFunctions, keyof SpaceFunctions>;\n";
+        text                           += "\ninterface WebFrontBridge" + std::string(spaces.empty() ? "" : "<Functions = CppFunctions>") + " {\n";
+        const std::string functionTable = spaces.empty() ? "CppFunctions" : "Functions";
+        text                           += "    readonly ready: Promise<void>;\n"
+                                          "    cppFunction<K extends keyof "
+                                          + functionTable + ">(name: K): " + functionTable
+                                          + "[K];\n"
+                                            "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
+                                            "}\n"
+                                            "\ndeclare const webFront: WebFrontBridge;\n";
         return text;
     }
 

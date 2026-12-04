@@ -78,7 +78,8 @@ const Scenario registryBindings{
                        "    readonly [webFrontList]: T;\n"
                        "}\n"
                        "\ntype WebFrontEntries<E> = E extends readonly [infer K, infer V] ? ReadonlyMap<WebFrontInput<K>, WebFrontInput<V>> : never;\n"
-                       "\ntype WebFrontInput<T> = T extends ArrayBufferView ? T\n"
+                       "\ntype WebFrontInput<T> = T extends ArrayBufferView\n"
+                       "    ? T | (T extends { readonly [index: number]: infer E } ? WebFrontList<E> | readonly E[] : never)\n"
                        "    : T extends readonly unknown[]\n"
                        "        ? { [K in keyof T]: WebFrontInput<T[K]> }\n"
                        "            | (number extends T[\"length\"]\n"
@@ -104,6 +105,6 @@ const Scenario registryBindings{
                 text.find(
                     "interface SpaceFunctions {\n    \"say \\\"hi\\\"\": WebFrontCall<() => Promise<void>> & WebFrontCall<(a: number) => Promise<void>>;\n}")
                 != string::npos);
-            require(text.find("cppFunction<K extends keyof SpaceFunctions>") != string::npos);
+            require(text.find("type SpacePageFunctions = SpaceFunctions & Omit<CppFunctions, keyof SpaceFunctions>;") != string::npos);
         });
     }};
