@@ -751,18 +751,28 @@
         }
 
         openStream(name, args, {signal, latest = false}) {
-            const values = [], readers = [];
+            // A queue in two arrays, as shift() would make draining a long backlog quadratic: values arrive in `arrived` and
+            // are read from the end of `reading`, which is `arrived` reversed.
+            let arrived = [], reading = [];
+            const readers = [];
+            const buffered = () => reading.length + arrived.length;
+            const drop = () => { arrived.length = 0; reading.length = 0; };
+            const take = () => {
+                if (!reading.length)
+                    [reading, arrived] = [arrived.reverse(), reading];
+                return reading.pop();
+            };
             let started = false, ended = null, closed = false, callId = 0, pending = null;
             const serve = () => {
                 // An abort drops what was not read, also once C++ has ended the stream, until the iterator is done.
-                if (signal?.aborted && !closed && (values.length || (ended && !("error" in ended)))) {
-                    values.length = 0;
+                if (signal?.aborted && !closed && (buffered() || (ended && !("error" in ended)))) {
+                    drop();
                     ended = {error: signal.reason};
                 }
-                while (readers.length && (values.length || ended)) {
+                while (readers.length && (buffered() || ended)) {
                     const reader = readers.shift();
-                    if (values.length)
-                        reader.resolve({value: values.shift(), done: false});
+                    if (buffered())
+                        reader.resolve({value: take(), done: false});
                     else if ("error" in ended) {
                         reader.reject(ended.error);
                         ended = {};  // an iterator throws once, then is done
@@ -778,8 +788,8 @@
                 started = true;
                 const item = value => {
                     if (latest)
-                        values.length = 0;
-                    values.push(value);
+                        drop();
+                    arrived.push(value);
                     serve();
                 };
                 const sent = (id, call) => { callId = id; pending = call; };
@@ -787,7 +797,7 @@
                     value => finish(value === undefined ? {} : {error: bridgeError(BridgeCode.malformed, `${name} did not answer with a stream`)}),
                     error => {
                         if (signal?.aborted)
-                            values.length = 0;  // a stream given up: what was not read is dropped
+                            drop();  // a stream given up: what was not read is dropped
                         finish({error});
                     });
             };
@@ -799,7 +809,7 @@
                     serve();
                 }),
                 return: value => {
-                    values.length = 0;
+                    drop();
                     ended = {};  // also over a failure not read yet
                     closed = true;
                     serve();
