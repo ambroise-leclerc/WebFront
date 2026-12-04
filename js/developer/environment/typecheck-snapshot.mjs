@@ -257,7 +257,7 @@ const projectSource = options => path =>
  * of the locked typescript package. Returns the snapshot and what phase 2 compiles: the root files, the options and
  * the configuration diagnostics.
  */
-export async function loadSnapshot(ts, {read, list, lock, typescript, entries = [], bounds = snapshotBounds, signal}) {
+export async function loadSnapshot(ts, {read, list, lock, typescript, entries = [], declarations: required = [], bounds = snapshotBounds, signal}) {
     const snapshot = createSnapshot(lock, bounds);
     const loadPackageFile = async (id, path) => {
         signal?.throwIfAborted();
@@ -316,6 +316,12 @@ export async function loadSnapshot(ts, {read, list, lock, typescript, entries = 
         // file belongs to the program, and nothing imports it.
         const declarations = listed.filter(path => declaration.test(path) && !sources.includes(path)).sort();
         rootNames = [...sources, ...declarations].map(path => `${projectRoot}/${path}`);
+    }
+    // The declarations the caller names (those of the C++ functions) are roots even where the project's patterns miss them.
+    for (const path of required) {
+        await loadProjectFile(path);
+        const root = `${projectRoot}/${path}`;
+        if (!rootNames.includes(root)) rootNames = [...rootNames, root];
     }
     snapshot.misses.clear();
     return {snapshot, rootNames, options, errors};

@@ -22,6 +22,7 @@ commands of the terminal operate on it:
 | `wf run`, `wf exec` | run a manifest script or a package's executable entry |
 | `wf list [--tree]`, `wf why <package>`, `wf info <package>` | list the installed packages, show them under the dependencies that bring them, explain or describe one |
 | `wf embed` | generate the C++ provider of the application's resources |
+| `wf bindings` | write the TypeScript declarations of the application's C++ functions (see [Typed C++ functions](#typed-c-functions-wf-bindings)) |
 
 The terminal also has commands of its own, without prefix, that only read the project: `ls`, `cat`, `tree` and `mounts`
 (see [the terminal](#the-terminal-and-the-applications-commands)). Project commands keep the `wf` prefix, which leaves
@@ -962,6 +963,40 @@ above). Rows before 0.9 were reconstructed from the header of each tag; 0.4.0 pr
 - Installing another package keeps every locked version that still satisfies a requested range and fails if its
   archive no longer matches the recorded integrity; only new ranges are resolved. Review the resulting lock
   changes. `wf restore` rebuilds the cache of a lock on a fresh machine (see above).
+
+## Typed C++ functions (`wf bindings`)
+
+`wf bindings` asks the running application what `cppFunction` registered and writes the TypeScript declarations into
+`ui/webfront-bindings.d.ts`, or into the `.d.ts` file named by `"bindings"` in the manifest:
+
+```ts
+type Settings = [speed: number, title: string];
+
+interface CppFunctions {
+    "app.apply": (a: Settings) => Promise<void>;
+    "app.greet": (a: string) => Promise<string>;
+}
+```
+
+It declares `webFront`, so remove a hand-written `declare const webFront` from your modules, which would hide it. `wf
+check` then refuses an unknown name, a wrong argument or a misused result. The file depends only on what is registered
+and can be versioned. `wf check` also refuses a file that no longer matches the application (`... is stale`), and a
+missing file that the manifest names.
+
+`SpaceFunctions` has one table per family of spaces, under its prefix. A page of a [space](SPACES.md) states which one
+it sees, where the space's functions come before the application's:
+
+```ts
+const space = webFront as unknown as WebFrontBridge<SpacePageFunctions<"/room/">>;
+```
+
+A described structure cannot take a name that the file declares itself (`CppFunctions`, `SpaceFunctions`,
+`SpacePageFunctions`, or one starting with `WebFront`): `wf bindings` says so.
+
+Limits: parameters are named `a`, `b`...; the functions of [spaces](SPACES.md) are listed in `SpaceFunctions` only while
+their space exists, and the spaces of one family are merged; the JavaScript functions that C++ calls are not declared; the application answers only an admitted
+view (`isLocalClient()`), otherwise `wf check` says the file was not compared. The manifest key `"bindings"` needs
+environment 1.3.1: an older one refuses it.
 
 ## Environment distribution and offline tests (maintainers)
 

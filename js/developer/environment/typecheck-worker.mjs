@@ -29,11 +29,11 @@ async function loadTypeScript(node) {
     return ts;
 }
 
-async function run({lock, typescript, entries, bounds: given}) {
+async function run({lock, typescript, entries, declarations, bounds: given}) {
     const bounds = given ?? snapshotBounds;
     const ts = await loadTypeScript(lock.packages[typescript]);
     const loaded = await loadSnapshot(ts, {read: path => call('read', path), list: directory => call('list', directory),
-        lock, typescript, entries, bounds, signal: controller.signal});
+        lock, typescript, entries, declarations, bounds, signal: controller.signal});
     controller.signal.throwIfAborted();
     const {snapshot, rootNames} = loaded;
     print(`Checking ${rootNames.length} root file${rootNames.length === 1 ? '' : 's'} with TypeScript ${ts.version} ` +

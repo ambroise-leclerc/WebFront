@@ -522,9 +522,20 @@ if(_browser_tests_available)
         webfront_add_journey_step(JourneyTest 0 "test" OUTPUT "PASSED: 2 specs" REQUIRES JourneyChecked PROVIDES JourneyTested)
         webfront_add_journey_step(JourneyBuild 0 "build" OUTPUT "Build ready" REQUIRES JourneyTested PROVIDES JourneyBuilt)
         webfront_add_journey_step(JourneyEmbed 0 "embed|LifeUI" OUTPUT "Generated generated/LifeUI.hpp" REQUIRES JourneyBuilt PROVIDES JourneyEmbedded)
+        # The declarations of the C++ functions (#755), here the driver's own: written by wf bindings, used by wf check,
+        # and refused once they no longer match the application.
+        webfront_add_journey_step(JourneyBindings 0 "bindings" OUTPUT "Generated ui/webfront-bindings\\.d\\.ts" REQUIRES JourneyEmbedded PROVIDES JourneyBound)
+        webfront_add_web_step(JourneyBindingsUsage REQUIRES JourneyBound PROVIDES JourneyBindingsUsed LOCK "${_journey}"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/test/fixtures/journey-bindings "${_journey}")
+        webfront_add_journey_step(JourneyBindingsCheck 0 "check" OUTPUT "No type errors" REQUIRES JourneyBindingsUsed PROVIDES JourneyBindingsChecked)
+        webfront_add_web_step(JourneyBindingsAge REQUIRES JourneyBindingsChecked PROVIDES JourneyBindingsAged LOCK "${_journey}"
+            COMMAND ${CMAKE_COMMAND} -DFILE=${_journey}/ui/webfront-bindings.d.ts -P ${PROJECT_SOURCE_DIR}/test/cmake/AgeBindings.cmake)
+        webfront_add_journey_step(JourneyBindingsStale 1 "check" OUTPUT "ui/webfront-bindings\\.d\\.ts is stale" REQUIRES JourneyBindingsAged PROVIDES JourneyBindingsDone)
+
         # Errors of the same project: a script outside its permissions, a cache that is not there, a lock that is out of date.
         webfront_add_journey_step(JourneyPermissionDenied 1 "run|denied" OUTPUT "Permission denied: writing ui/main\\.tsx" REQUIRES JourneyEmbedded)
-        webfront_add_web_step(JourneyEmptyCache REQUIRES JourneyEmbedded PROVIDES JourneyCacheEmptied
+        # After the bindings steps, which type-check with the packages of that cache.
+        webfront_add_web_step(JourneyEmptyCache REQUIRES JourneyEmbedded JourneyBindingsDone PROVIDES JourneyCacheEmptied
             COMMAND ${CMAKE_COMMAND} -E remove_directory "${_journey}/.webfront/developer/packages")
         webfront_add_journey_step(JourneyOfflineMissing 1 "restore|--offline" OUTPUT "react@19\\.3\\.1 \\(missing\\)" REQUIRES JourneyCacheEmptied PROVIDES JourneyCacheChecked)
         webfront_add_journey_step(JourneyRestore 0 "restore" OUTPUT "Restored 8 of 8 packages" REQUIRES JourneyCacheChecked PROVIDES JourneyRestored)

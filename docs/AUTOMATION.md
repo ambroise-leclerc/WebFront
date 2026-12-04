@@ -49,7 +49,7 @@ change them.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `grants` | none | The granted operations: `check`, `build`, `test`, `preview`, `inspect`, `interact` (click/fill), `call`, `packages` (`list`, `why`, `info`), the setup grants `init`, `create`, `install`, `restore`, `embed`, and `state` for the `webfront.state.*` tools that read the running application. None leaves only session discovery. |
+| `grants` | none | The granted operations: `check`, `build`, `test`, `preview`, `inspect`, `interact` (click/fill), `call`, `packages` (`list`, `why`, `info`), `bindings`, the setup grants `init`, `create`, `install`, `restore`, `embed`, and `state` for the `webfront.state.*` tools that read the running application. None leaves only session discovery. |
 | `callbacks` | none | The application callbacks `call` may invoke, by exact name (see below). |
 | `mcpPort` | 0 | The port of the listener; 0 lets the OS choose. A chosen port is never replaced: when it is taken the activation throws a `std::system_error` that names the address, the port and the cause. |
 | `mcpToken` | absent | An application-supplied Bearer token, retained across launches if the application supplies the same value. Absent selects a fresh random token per session. Use a long random secret outside the project. |
@@ -221,6 +221,7 @@ Operations and their arguments:
 | `install` | `{package?}` (one `name[@range]`; none installs the locked graph) | `install` |
 | `restore` | `{}` | `restore` |
 | `embed` | `{provider}` or `{entry, output}` | `embed` |
+| `bindings` | `{}` (writes the declarations of the C++ functions; environment 1.3.1) | `bindings` |
 | `click` | `{pageId, elementId}` | `interact` |
 | `fill` | `{pageId, elementId, value}` | `interact` |
 | `call` | `{callback, value?}` | `call` |

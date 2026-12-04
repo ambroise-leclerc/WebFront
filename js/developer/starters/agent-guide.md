@@ -87,6 +87,7 @@ them over MCP at a URL of its own: it is the MCP server, no other program is nee
 | `wf install react@19.3.1` | `operation: "install", arguments: {package: "react@19.3.1"}` |
 | `wf dev ui/main.ts` | `operation: "preview", arguments: {entry: "ui/main.ts"}` after each edit |
 | `wf check` | `operation: "check"` |
+| `wf bindings` (after changing what C++ registers) | `operation: "bindings"` (grant `bindings`) |
 | `wf test` | `operation: "test"` |
 | `wf build` | `operation: "build"` |
 | `wf embed ui/main.ts --output generated/AppUI.hpp` | `operation: "embed", arguments: {entry, output}` |

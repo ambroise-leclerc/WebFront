@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <source_location>
 #include <stdexcept>
@@ -90,6 +91,24 @@ template <typename Element>
         return std::is_signed_v<E> ? "BigInt64Array" : "BigUint64Array";
 }
 
+/// `text` as a TypeScript string literal.
+[[nodiscard]] inline std::string quoted(std::string_view text) {
+    std::string literal = "\"";
+    for (const char character : text) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (character == '"' || character == '\\')
+            literal += std::string{'\\', character};
+        else if (byte < 0x20 || byte == 0x7f)
+            literal += std::format("\\x{:02x}", byte);
+        else
+            literal += character;
+    }
+    return literal + '"';
+}
+
+/// Set while the types of the page's declarations are written: they tell a std::bitset from a container of bytes.
+inline thread_local bool namingBitsets = false;
+
 /// The members of a union, in parentheses when it is the element of an array.
 [[nodiscard]] inline std::string parenthesized(std::string type) {
     return type.find('|') == std::string::npos ? type : '(' + std::move(type) + ')';
@@ -122,7 +141,7 @@ template <typename T>
     else if constexpr (std::is_convertible_v<U, std::string_view>)
         return "string";
     else if constexpr (msg::is_bitset_v<U>)
-        return "Uint8Array";
+        return namingBitsets ? "WebFrontBitset" : "Uint8Array";
     else if constexpr (bridge::described<U>)
         return std::string{bridge::structName<U>()};
     else if constexpr (msg::is_optional_v<U>)
@@ -152,6 +171,22 @@ template <typename T>
 }
 }  // namespace detail
 
+/// While alive, on this thread, a std::bitset is written `WebFrontBitset`: what wf bindings declares.
+class BitsetNaming {
+public:
+    BitsetNaming() noexcept : previous(detail::namingBitsets) {
+        detail::namingBitsets = true;
+    }
+    BitsetNaming(const BitsetNaming&)            = delete;
+    BitsetNaming& operator=(const BitsetNaming&) = delete;
+    ~BitsetNaming() {
+        detail::namingBitsets = previous;
+    }
+
+private:
+    bool previous;
+};
+
 /**
  * The TypeScript type that JavaScript gives or receives for the C++ type T on the bridge: `boolean`, `number`, `string`,
  * the typed array of a container of numbers (`Uint8Array` for a `std::bitset`, packed), `[A, B]` for a tuple or a pair,
@@ -163,43 +198,62 @@ template <typename T>
     return detail::typescriptName<T>();
 }
 
+/// The TypeScript declaration of one described structure, as a function that carries it needs it.
+struct StructureDeclaration {
+    std::string     name;
+    std::type_index type;
+    std::string     text;  // "/** bounds */\ntype Name = [...];\n", without `export`
+};
+
 namespace detail {
-/// Appends the declarations of the described structures that T is or holds, each once and after those it names.
+/// Appends the declarations of the described structures that T is or holds, each type once and after those it names.
 template <typename T>
-void declareStructures(std::map<std::string, std::type_index>& declared, std::string& text) {
+void declareStructures(std::vector<StructureDeclaration>& declared) {
     using U = std::remove_cvref_t<T>;
     if constexpr (bridge::described<U>) {
-        const auto [known, inserted] = declared.try_emplace(std::string{bridge::structName<U>()}, std::type_index(typeid(U)));
-        if (!inserted) {
-            if (known->second != std::type_index(typeid(U)))
-                throw std::logic_error("Two described structures are named " + known->first + ": give each its own name");
-            return;
-        }
+        const std::string     name{bridge::structName<U>()};
+        const std::type_index type{typeid(U)};
+        for (const auto& known : declared)
+            if (known.type == type)
+                return;
+        // Marked before its members, which may hold the structure again (a node and its children); written after them.
+        declared.push_back({name, type, {}});
         std::string fields, bounds;
         bridge::forEachMember<U>([&](const auto& member) {
             using Value = std::remove_cvref_t<decltype(std::declval<U&>().*(member.pointer))>;
-            declareStructures<Value>(declared, text);
+            declareStructures<Value>(declared);
             fields += (fields.empty() ? "" : ", ") + std::string(member.name) + ": " + typescriptName<Value>();
             if constexpr (std::remove_cvref_t<decltype(member)>::bounded)
                 bounds += (bounds.empty() ? "" : "; ") + std::string(member.name) + ": " + std::format("{} to {}", member.min, member.max);
         });
-        text += (bounds.empty() ? std::string{} : "/** " + bounds + " */\n") + "export type " + std::string{bridge::structName<U>()} + " = [" + fields + "];\n";
+        std::erase_if(declared, [&](const auto& known) {
+            return known.type == type;
+        });
+        declared.push_back({name, type, (bounds.empty() ? std::string{} : "/** " + bounds + " */\n") + "type " + name + " = [" + fields + "];\n"});
     } else if constexpr (msg::is_variant_v<U>) {
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (declareStructures<std::variant_alternative_t<I, U>>(declared, text), ...);
+            (declareStructures<std::variant_alternative_t<I, U>>(declared), ...);
         }(std::make_index_sequence<std::variant_size_v<U>>{});
     } else if constexpr (msg::is_expected_v<U>) {
         if constexpr (!std::is_void_v<typename U::value_type>)
-            declareStructures<typename U::value_type>(declared, text);
-        declareStructures<typename U::error_type>(declared, text);
+            declareStructures<typename U::value_type>(declared);
+        declareStructures<typename U::error_type>(declared);
     } else if constexpr (requires { typename U::value_type; }) {
         if constexpr (!std::same_as<std::remove_cvref_t<typename U::value_type>, U>)
-            declareStructures<typename U::value_type>(declared, text);
+            declareStructures<typename U::value_type>(declared);
     } else if constexpr (requires { std::tuple_size<U>::value; }) {
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (declareStructures<std::tuple_element_t<I, U>>(declared, text), ...);
+            (declareStructures<std::tuple_element_t<I, U>>(declared), ...);
         }(std::make_index_sequence<std::tuple_size_v<U>>{});
     }
+}
+
+/// Refuses two structures of different types under one name.
+inline void requireDistinctNames(const std::vector<StructureDeclaration>& declared) {
+    std::map<std::string, std::type_index> names;
+    for (const auto& structure : declared)
+        if (names.try_emplace(structure.name, structure.type).first->second != structure.type)
+            throw std::logic_error("Two described structures are named " + structure.name + ": give each its own name");
 }
 }  // namespace detail
 
@@ -214,15 +268,21 @@ void declareStructures(std::map<std::string, std::type_index>& declared, std::st
 template <typename... T>
     requires(bridge::described<T> && ...)
 [[nodiscard]] std::string typescriptDeclaration() {
-    std::map<std::string, std::type_index> declared;
-    std::string                            text;
-    (detail::declareStructures<T>(declared, text), ...);
+    std::vector<StructureDeclaration> declared;
+    (detail::declareStructures<T>(declared), ...);
+    detail::requireDistinctNames(declared);
+    std::string text;
+    for (const auto& structure : declared) {
+        // After the comment of the bounds, when there is one.
+        const auto line = structure.text.starts_with("/**") ? structure.text.find('\n') + 1 : 0;
+        text           += structure.text.substr(0, line) + "export " + structure.text.substr(line);
+    }
     return text;
 }
 
 /// The signature of a function as a page declares it: `(a: number, b: string) => Promise<string>`. A call from JavaScript
 /// always returns a Promise, also for a function that returns nothing.
-[[nodiscard]] inline std::string typescriptSignature(const std::vector<std::string>& parameters, std::string_view result) {
+[[nodiscard]] inline std::string typescriptWholeSignature(const std::vector<std::string>& parameters, std::string_view result) {
     std::string text = "(";
     for (std::size_t i = 0; i < parameters.size(); ++i) {
         if (i != 0)
@@ -233,7 +293,12 @@ template <typename... T>
             text += std::to_string(i / 26);
         text += ": " + parameters[i];
     }
-    return boundedText(text + ") => Promise<" + std::string(result) + ">", maxSignatureBytes);
+    return text + ") => Promise<" + std::string(result) + ">";
+}
+
+/// typescriptWholeSignature(), cut to what the inspectors show.
+[[nodiscard]] inline std::string typescriptSignature(const std::vector<std::string>& parameters, std::string_view result) {
+    return boundedText(typescriptWholeSignature(parameters, result), maxSignatureBytes);
 }
 
 // --- Numbers of a page -----------------------------------------------------------------------------------------
@@ -309,6 +374,9 @@ struct FunctionRecord {
     bool                        takesCaller = false;  // its first parameter is the calling UI
     bool                        deferred    = false;  // it returns a sender (a ResultTask): the answer comes when it completes
     std::shared_ptr<TimingGate> gate;
+    // For the declarations written for the page (wf bindings): set before the record is published, read only afterwards.
+    std::string                       wholeSignature;
+    std::vector<StructureDeclaration> structures;
 
     std::atomic<std::uint64_t> calls{0};
     std::atomic<std::uint64_t> failures{0};
@@ -520,6 +588,118 @@ public:
         for (const auto& record : alive(0))
             functions.push_back(snapshot(*record));
         return functions;
+    }
+
+    /**
+     * The TypeScript declarations of the functions registered now, for the page's own project (`wf bindings`): the
+     * structures they carry, `interface CppFunctions`, `interface SpaceFunctions` and the type of `webFront`. The text
+     * depends only on what is registered: names are sorted, and nothing of the run (date, order, place) is written.
+     * The functions of WebFront (`webfront.*`) are left out. Throws std::logic_error for two structures of one name.
+     */
+    [[nodiscard]] std::string bindings() const {
+        // The functions of the application, and those of each family of spaces under the prefix its spaces share.
+        std::map<std::string, std::set<std::string>>                        functions;
+        std::map<std::string, std::map<std::string, std::set<std::string>>> spaces;
+        std::vector<StructureDeclaration>                                   structures;
+        for (const auto& record : alive(0)) {
+            if (record->name.starts_with("webfront."))
+                continue;
+            (record->scope.empty() ? functions : spaces[familyOf(record->scope)])[record->name].insert(record->wholeSignature);
+            for (const auto& structure : record->structures)
+                if (std::ranges::none_of(structures, [&](const auto& known) {
+                        return known.type == structure.type;
+                    }))
+                    structures.push_back(structure);
+        }
+        detail::requireDistinctNames(structures);
+        for (const auto& structure : structures)
+            if (structure.name.starts_with("WebFront") || structure.name == "CppFunctions" || structure.name == "SpaceFunctions"
+                || structure.name == "SpacePageFunctions")
+                throw std::logic_error("A described structure cannot be named " + structure.name + ": wf bindings declares that name itself");
+        std::ranges::sort(structures, {}, &StructureDeclaration::name);
+
+        std::string text = "// Written by `wf bindings` from the C++ functions the application registers. Do not edit.\n";
+        for (const auto& structure : structures)
+            text += "\n" + structure.text;
+        const auto writeEntries = [&text](const auto& entries, std::string_view indent) {
+            for (const auto& [function, signatures] : entries) {
+                // Spaces may register one name with several signatures: an intersection of functions is callable as each.
+                std::string type;
+                for (const auto& signature : signatures)
+                    type += (type.empty() ? "" : " & ") + ("WebFrontCall<" + signature + ">");
+                text += std::string(indent) + detail::quoted(function) + ": " + type + ";\n";
+            }
+        };
+        text += "\ninterface CppFunctions {\n";
+        writeEntries(functions, "    ");
+        text += "}\n";
+        if (!spaces.empty()) {
+            text += "\ninterface SpaceFunctions {\n";
+            for (const auto& [family, entries] : spaces) {
+                text += "    " + detail::quoted(family) + ": {\n";
+                writeEntries(entries, "        ");
+                text += "    };\n";
+            }
+            text += "}\n";
+        }
+        // What webFront.list() returns is not an array: an argument that is a list takes it, a plain short array, a Set,
+        // or a Map for entries. Each helper is named only when a signature needs it, so that a project need not know the
+        // library types of what it does not use. A std::bitset takes its packed Uint8Array and nothing else.
+        const bool lists   = text.find("[]") != std::string::npos;
+        const bool numbers = text.find("Array") != std::string::npos;
+        const bool bitsets = text.find("WebFrontBitset") != std::string::npos;
+        text              += "\ndeclare const webFrontList: unique symbol;\n"
+                             "\ninterface WebFrontList<T> {\n"
+                             "    readonly [webFrontList]: T;\n"
+                             "}\n";
+        if (bitsets)
+            text += "\ndeclare const webFrontBitset: unique symbol;\n"
+                    "\ninterface WebFrontBitset extends Uint8Array {\n"
+                    "    readonly [webFrontBitset]?: true;\n"
+                    "}\n";
+        if (lists)
+            text += "\ntype WebFrontEntries<E> = E extends readonly [infer K, infer V] ? ReadonlyMap<WebFrontInput<K>, WebFrontInput<V>> : never;\n";
+        // The bridge encodes no lone bigint: the numbers of a list or of a plain array are numbers, for 64 bits too.
+        text += "\ntype WebFrontInput<T> = T extends ArrayBufferView\n    ? ";
+        if (bitsets)
+            text += "typeof webFrontBitset extends keyof T ? Uint8Array : ";
+        text += "T | WebFrontList<number> | readonly number[]";
+        if (numbers || lists)
+            text += " | ReadonlySet<number>";
+        text += "\n"
+                "    : T extends readonly unknown[]\n"
+                "        ? { [K in keyof T]: WebFrontInput<T[K]> }\n"
+                "            | (number extends T[\"length\"]\n"
+                "                ? WebFrontList<WebFrontInput<T[number]>>";
+        if (lists)
+            text += " | ReadonlySet<WebFrontInput<T[number]>> | WebFrontEntries<T[number]>";
+        text += "\n"
+                "                : never)\n"
+                "        : T;\n"
+                "\ntype WebFrontCall<F> = F extends (...args: infer A) => infer R ? (...args: { [K in keyof A]: WebFrontInput<A[K]> }) => R : never;\n";
+        // A page of a space sees its functions before the application's: it states so by the type it gives webFront.
+        if (!spaces.empty())
+            text += "\ntype SpacePageFunctions<S extends keyof SpaceFunctions> = SpaceFunctions[S] & Omit<CppFunctions, keyof SpaceFunctions[S]>;\n";
+        text                           += "\ninterface WebFrontBridge" + std::string(spaces.empty() ? "" : "<Functions = CppFunctions>") + " {\n";
+        const std::string functionTable = spaces.empty() ? "CppFunctions" : "Functions";
+        text                           += "    readonly ready: Promise<void>;\n"
+                                          "    readonly bound: Promise<void>;\n"
+                                          "    cppFunction<K extends keyof "
+                                          + functionTable + ">(name: K): " + functionTable
+                                          + "[K];\n"
+                                            "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
+                                            "}\n"
+                                            "\ndeclare const webFront: WebFrontBridge;\n";
+        return text;
+    }
+
+    /// The prefix of the family of the space at `scope` ("/room/a/" gives "/room/"): what the spaces of a family share,
+    /// whichever of them exist when the declarations are written.
+    [[nodiscard]] static std::string familyOf(std::string_view scope) {
+        if (scope.ends_with('/'))
+            scope.remove_suffix(1);
+        const auto slash = scope.rfind('/');
+        return std::string{scope.substr(0, slash == std::string_view::npos ? 0 : slash + 1)};
     }
 
     /// The function registered under that name (and in that space), if it still is.
