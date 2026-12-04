@@ -490,3 +490,75 @@ const Scenario callDelays{"A typed call to JavaScript that is not answered withi
                                   });
                               });
                           }};
+
+const Scenario streamedCallback{"A callback that returns a Stream sends each value, then the end of the call", {"deferred"}, [] {
+                                    DeferredBrowser browser;
+                                    browser.app.cppFunction("letters", [](const std::string& prefix) {
+                                        return Stream<std::string>{[prefix](StreamWriter<std::string> out) -> ResultTask<void> {
+                                            co_await out.write(prefix + "-first");
+                                            co_await deferredGate();
+                                            co_await out.write(prefix + "-second");
+                                        }};
+                                    });
+                                    browser.connect();
+                                    when("the browser calls it", [&] {
+                                        browser.call("letters", 4, "item");
+                                        then("the first value is sent while the producer is suspended", [&] {
+                                            require(Socket::wrote("item-first"));
+                                            require(!Socket::wrote("item-second"));
+                                        });
+                                        andWhen("the producer goes on", [&] {
+                                            deferredGates.release(0);
+                                            then("the next value follows", [&] {
+                                                require(Socket::wrote("item-second"));
+                                            });
+                                        });
+                                        andWhen("the browser leaves the stream", [&] {
+                                            Socket::receive(cancelMessage(4));
+                                            then("the producer is stopped and sends nothing more", [&] {
+                                                require(!Socket::wrote("item-second"));
+                                            });
+                                        });
+                                    });
+                                }};
+
+const Scenario streamBackPressure{"A stream suspends its producer while the connection has more frames pending than its window", {"deferred"}, [] {
+                                      DeferredBrowser    browser;
+                                      int                written = 0;
+                                      std::weak_ptr<int> alive;
+                                      browser.app.cppFunction("numbers", [&written, &alive] {
+                                          auto held = std::make_shared<int>(0);
+                                          alive     = held;
+                                          return Stream<std::uint32_t>{[&written, held](StreamWriter<std::uint32_t> out) -> ResultTask<void> {
+                                                                           for (std::uint32_t i = 0; i < 100; ++i) {
+                                                                               ++written;
+                                                                               co_await out.write(i);
+                                                                           }
+                                                                       },
+                                                                       2};
+                                      });
+                                      browser.connect();
+                                      Socket::deferWrites();
+                                      browser.call("numbers", 6);
+                                      when("the page reads nothing", [&] {
+                                          then("the producer waits, with a bounded number of values written", [&] {
+                                              require(written == 3);
+                                          });
+                                          andWhen("the page reads on", [&] {
+                                              for (int turns = 0; turns < 1000 && Socket::completeDeferredWrites() != 0; ++turns) { }
+                                              then("every value is sent, and the producer is released", [&] {
+                                                  require(written == 100);
+                                                  require(alive.expired());
+                                              });
+                                          });
+                                          andWhen("the connection closes", [&] {
+                                              Socket::fail(std::make_error_code(std::errc::connection_reset));
+                                              for (int turns = 0; turns < 1000 && Socket::completeDeferredWrites() != 0; ++turns) { }
+                                              then("the producer is stopped without writing more", [&] {
+                                                  require(written == 3);
+                                                  require(alive.expired());
+                                              });
+                                          });
+                                      });
+                                      Socket::deferWrites(false);
+                                  }};

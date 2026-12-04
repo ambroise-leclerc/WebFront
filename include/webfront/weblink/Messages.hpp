@@ -53,6 +53,7 @@ enum class Command : uint8_t {
     functionReturn,  // 1:Command  1:ParamsCount 2:Reserved  4:CallId  4:ParamsDataSize
     domBatch,        // version 1, uint32 little-endian batch id, bounded DOM operation stream
     cancelCall,      // the header of a call with no parameter and no payload: the browser abandons the call of that CallId
+    streamItem,      // laid out as functionReturn: one value of the stream that answers CallId, whose functionReturn ends it
 };
 
 enum class CodedType : uint8_t {
@@ -1528,6 +1529,13 @@ template <http::BuffersPolicyType Policy = http::DefaultBuffersPolicy>
 class FunctionReturn : public FunctionCallBase<FunctionReturn<Policy>, Command::functionReturn, Policy> {
     friend class MessageBase<FunctionReturn<Policy>>;
     friend class FunctionCallBase<FunctionReturn<Policy>, Command::functionReturn, Policy>;
+};
+
+/// Encodes one value of the stream that answers a call
+template <http::BuffersPolicyType Policy = http::DefaultBuffersPolicy>
+class StreamItem : public FunctionCallBase<StreamItem<Policy>, Command::streamItem, Policy> {
+    friend class MessageBase<StreamItem<Policy>>;
+    friend class FunctionCallBase<StreamItem<Policy>, Command::streamItem, Policy>;
 };
 
 }  // namespace webfront::msg

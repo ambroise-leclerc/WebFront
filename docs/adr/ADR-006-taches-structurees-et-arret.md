@@ -8,6 +8,7 @@
 | 1.1 | 2026-10-13 | Acceptée | Ambroise Leclerc | Fermeture des WebSockets et terminaison des opérations avant destruction de WebFront. | [b4fa321](https://github.com/ambroise-leclerc/WebFront/commit/b4fa321e6c10c296a0807d56b007f4cd9ec5635c) |
 | 2.0 | 2026-10-18 | Acceptée | Ambroise Leclerc | Portée structurée commune, tâches applicatives possédées, TaskHandle et annulation locale des appels sender. | [0657923](https://github.com/ambroise-leclerc/WebFront/commit/0657923697ef697019f2a898754740971e79a79f) |
 | 2.1 | 2026-10-25 | Acceptée | Ambroise Leclerc | Worker gzip possédé, admission bornée et jointure avant drainage des continuations réseau (#283). | — |
+| 2.2 | 2026-12-04 | Proposée | Ambroise Leclerc | Le producteur d’un flux est le travail différé de son appel : même possession, même arrêt et même jointure (#758). | Branche `758-typed-streams` |
 
 ## État et chronologie
 

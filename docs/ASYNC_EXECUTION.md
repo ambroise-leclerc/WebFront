@@ -311,3 +311,31 @@ subsequent write. After external run callers return, server drain joins CPU work
 and joining its existing task scope. No CPU task or encoded/decoded buffer is detached from its
 owner. See [HTTP asset encoding](HTTP_ASSETS.md) for 503 backpressure, memory reservations and
 remaining synchronous provider-read and non-interruptible-decode limits.
+
+## Streams to the page
+
+A callback may return a `webfront::Stream<T>`, an ordered sequence of values of a bridge type:
+
+```cpp
+app.cppFunction("progress", [](std::uint32_t steps) {
+    return webfront::Stream<std::uint32_t>{[steps](webfront::StreamWriter<std::uint32_t> out) -> webfront::ResultTask<void> {
+        for (std::uint32_t step = 0; step < steps; ++step)
+            co_await out.write(step);
+    }};
+});
+```
+
+```js
+for await (const step of webFront.cppStream("progress")(100)) show(step);
+```
+
+- `write` sends the values in order and suspends the producer while the connection has more than `Stream::window` frames
+  (16 by default, 0 to wait for each) awaiting the network. `publish` sends a state: an unsent one is replaced. A
+  producer that only publishes must suspend on its own, as it runs on the server context.
+- The loop ends when `produce` returns and throws what it throws, a `BridgeError` with its code.
+- `break` (the iterator's `return()`), the `signal` of `cppStream(name, {signal})` or the disconnection stop the producer
+  through its stop token: its next `write` completes stopped. Frames already queued are discarded by the page.
+  Shutdown stops and joins the producer.
+- The back-pressure is that of the network. Values received and not yet read accumulate in the page; with
+  `{latest: true}` only the last one is kept.
+- The call is sent at the first `next()`. A stream has no delay: `defaultTimeout` does not apply to it.

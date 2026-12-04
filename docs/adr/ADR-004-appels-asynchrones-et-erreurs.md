@@ -15,6 +15,7 @@
 | 2.6 | 2026-11-05 | Acceptée | Ambroise Leclerc | Réponse différée : un callback `cppFunction` peut renvoyer un sender ou un `ResultTask<R>` (#459, ADR-020). | [c817501](https://github.com/ambroise-leclerc/WebFront/commit/c81750191ff0d1e1e1e8f4b42ee5ef49d0d69d64) |
 | 2.7 | 2026-12-04 | Proposée | Ambroise Leclerc | Les arguments et résultats des appels s'étendent aux conteneurs de la bibliothèque standard, à `std::optional`, `std::variant` et `std::expected` (ADR-003 1.20, #757) ; les signatures TypeScript du registre les décrivent. | Branche `757-std-containers` |
 | 2.8 | 2026-12-04 | Proposée | Ambroise Leclerc | Délai de réponse optionnel dans les deux sens (`webfront.timeout`), abandon d’un appel JavaScript par `AbortSignal` avec arrêt du `ResultTask` C++, identifiants sur 32 bits (#759, ADR-003 1.22). | Branche `759-call-timeout-cancel` |
+| 2.9 | 2026-12-04 | Proposée | Ambroise Leclerc | Troisième forme d’appel de C++ vers la page : un callback rend un `Stream<T>`, lu par `cppStream` (#758). | Branche `758-typed-streams` |
 
 ## État et chronologie
 
@@ -70,6 +71,14 @@ fonction JavaScript continue et sa réponse tardive est écartée. L'appel C++ n
 Les callbacks enregistrés sont possédés par le stockage de l’application. Les signatures
 ordinaires sont déduites ; les lambdas génériques et opérateurs surchargés utilisent
 `cppFunction<R, Args...>` explicitement.
+
+**Flux.** Un callback qui rend un `webfront::Stream<T>` envoie une suite ordonnée de valeurs, que la page lit avec
+`for await (const v of webFront.cppStream(nom)(...))`. `StreamWriter::write` suspend le producteur tant que la connexion a
+plus de `window` trames en attente ; `publish` ne garde que la dernière valeur non envoyée. La fin et l'échec (code de
+`BridgeError`) sont ceux de l'appel. Quitter la boucle, un `AbortSignal` ou la déconnexion arrêtent le producteur par son
+jeton d'arrêt ; l'arrêt de l'application le joint (ADR-006). La contre-pression porte sur le réseau : les valeurs reçues
+qu'une page ne lit pas s'accumulent dans la page, sauf avec `{latest: true}`. Un générateur `co_yield` a été écarté : la
+fonction productrice est un `ResultTask<void>` ordinaire qui reçoit l'écrivain, sans nouveau type de coroutine.
 
 ## Options écartées et motifs
 

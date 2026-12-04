@@ -104,6 +104,14 @@ const Scenario registryBindings{
                 static_cast<void>(first.bindings());
             });
         });
+        then("the functions that answer with a stream are the names cppStream takes", [&] {
+            const auto signature = inspect::typescriptWholeSignature({"number"}, "number", true);
+            requireEqual(signature, string{"(a: number) => AsyncIterable<number>"});
+            const auto count = add(first, "app.count", signature);
+            const auto text  = first.bindings();
+            require(text.contains("type WebFrontStreams<F>"));
+            require(text.contains("cppStream<K extends WebFrontStreams<CppFunctions>>"));
+        });
         then("a bitset is named apart, and takes its packed bytes alone", [&] {
             requireEqual(inspect::typescriptType<bitset<12>>(), string{"Uint8Array"});
             string name;

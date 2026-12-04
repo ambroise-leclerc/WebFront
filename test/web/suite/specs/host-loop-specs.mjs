@@ -175,6 +175,13 @@ describe('Host-loop example', () => {
         expect(used).toEqual([0, false, false, 0]);
     }, limit);
 
+    it('follows the progress of a still through a stream', async () => {
+        const button = control('still');
+        button.click();
+        await until(() => button.textContent.startsWith('Still in'), 'the still');
+        expect(button.disabled).toBeFalse();
+    }, limit);
+
     it('computes with CUDA where a device exists, and says so where none does', async () => {
         change('quality', 'value', '1');
         change('glass', 'checked', true);
