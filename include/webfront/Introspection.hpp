@@ -688,17 +688,18 @@ public:
             text += "\ntype WebFrontStreams<F> = { [K in keyof F]: F[K] extends (...args: never[]) => AsyncIterable<unknown> ? K : never }[keyof F];\n";
         text                           += "\ninterface WebFrontBridge" + std::string(spaces.empty() ? "" : "<Functions = CppFunctions>") + " {\n";
         const std::string functionTable = spaces.empty() ? "CppFunctions" : "Functions";
-        text                           += "    readonly ready: Promise<void>;\n"
-                                          "    readonly bound: Promise<void>;\n"
-                                          "    cppFunction<K extends keyof "
-                                          + functionTable + ">(name: K, options?: { signal?: AbortSignal; timeout?: number }): " + functionTable + "[K];\n"
-                                          + (streams ? "    cppStream<K extends WebFrontStreams<" + functionTable
-                                                           + ">>(name: K, options?: { signal?: AbortSignal; latest?: boolean }): " + functionTable + "[K];\n"
-                                                     : std::string{})
-                                          + "    defaultTimeout: number;\n"
-                                            "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
-                                            "}\n"
-                                            "\ndeclare const webFront: WebFrontBridge;\n";
+        text += "    readonly ready: Promise<void>;\n"
+                "    readonly bound: Promise<void>;\n"
+                "    cppFunction<K extends "
+                + (streams ? "Exclude<keyof " + functionTable + ", WebFrontStreams<" + functionTable + ">>" : "keyof " + functionTable)
+                + ">(name: K, options?: { signal?: AbortSignal; timeout?: number }): " + functionTable + "[K];\n"
+                + (streams ? "    cppStream<K extends WebFrontStreams<" + functionTable
+                                 + ">>(name: K, options?: { signal?: AbortSignal; latest?: boolean }): " + functionTable + "[K];\n"
+                           : std::string{})
+                + "    defaultTimeout: number;\n"
+                  "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
+                  "}\n"
+                  "\ndeclare const webFront: WebFrontBridge;\n";
         return text;
     }
 

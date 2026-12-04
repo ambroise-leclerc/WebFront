@@ -111,6 +111,7 @@ const Scenario registryBindings{
             const auto text  = first.bindings();
             require(text.contains("type WebFrontStreams<F>"));
             require(text.contains("cppStream<K extends WebFrontStreams<CppFunctions>>"));
+            require(text.contains("cppFunction<K extends Exclude<keyof CppFunctions, WebFrontStreams<CppFunctions>>>"));
         });
         then("a bitset is named apart, and takes its packed bytes alone", [&] {
             requireEqual(inspect::typescriptType<bitset<12>>(), string{"Uint8Array"});

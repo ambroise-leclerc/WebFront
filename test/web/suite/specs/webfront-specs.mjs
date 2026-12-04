@@ -645,6 +645,14 @@ describe('WebFront browser integration', () => {
         })().then(() => null, failure => failure);
         expect(error?.name).toBe('AbortError');
         await reaches(before + 2);
+
+        // A falsy reason is a reason all the same: the loop throws it rather than ending.
+        const falsy = new AbortController();
+        const reader = webFront.cppStream('endlessStream', {signal: falsy.signal})();
+        await reader.next();
+        falsy.abort(0);
+        await expectAsync(reader.next()).toBeRejectedWith(0);
+        await reaches(before + 3);
         expect(webFront.pendingCalls.size).toBe(0);
     });
 

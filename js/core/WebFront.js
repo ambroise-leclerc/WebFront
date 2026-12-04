@@ -544,13 +544,18 @@
             }
         }
 
-        /// Stops waiting for a sent call and tells C++, which stops what computes its answer. Settle `pending` first.
+        /// Stops waiting for a sent call and tells C++, which stops what computes its answer. Never throws: the caller
+        /// settles `pending` next.
         abandonCall(callId, pending) {
             if (this.pendingCalls.get(callId) !== pending)
                 return false;
             this.pendingCalls.delete(callId);
             this.abandonedCallIds.add(callId);
-            this.sendCancel(callId);
+            try {
+                this.sendCancel(callId);
+            } catch (error) {
+                console.error("[WebFront cancel]", error);
+            }
             return true;
         }
 
@@ -753,7 +758,7 @@
                     const reader = readers.shift();
                     if (values.length)
                         reader.resolve({value: values.shift(), done: false});
-                    else if (ended.error) {
+                    else if ("error" in ended) {
                         reader.reject(ended.error);
                         ended = {};  // an iterator throws once, then is done
                     } else
