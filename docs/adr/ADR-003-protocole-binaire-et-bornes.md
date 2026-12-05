@@ -27,6 +27,7 @@
 | 1.20 | 2026-12-04 | Proposée | Ambroise Leclerc | Conteneurs de la bibliothèque standard (#757) : séquences, ensembles, tables, adaptateurs et `std::mdspan` ; listes imbriquées ; éléments booléens, numériques et absents ; `std::optional` (code `undefined`), `std::variant` et `std::expected` en tuples ; formes unifiées ; éléments de tableau typé choisis par taille et signe. Aucun nouveau code de fil. | Branche `757-std-containers` |
 | 1.21 | 2026-12-04 | Proposée | Ambroise Leclerc | Structures nommées (#756) : un type décrit par `bridge::Struct<T>` (membres listés en C++23, ou réflexion C++26) est encodé comme le tuple de ses champs, sans code de fil ni changement du codec JavaScript ; bornes des champs numériques vérifiées au décodage C++ ; déclaration TypeScript en tuple étiqueté. | Branche `756-named-structs` |
 | 1.22 | 2026-12-04 | Proposée | Ambroise Leclerc | Identifiants d’appel sur 32 bits dans un en-tête de 12 octets (rupture de format, pré-alpha) ; commande `cancelCall` par laquelle le navigateur abandonne un appel ; code réservé `webfront.timeout` (#759). | Branche `759-call-timeout-cancel` |
+| 1.23 | 2026-12-04 | Proposée | Ambroise Leclerc | Flux typés : commande `streamItem`, un retour partiel d’un appel dont le `functionReturn` marque la fin (#758). | Branche `758-typed-streams` |
 
 ## État et chronologie
 
@@ -52,6 +53,10 @@ la commande, le nombre de valeurs, deux octets réservés à zéro, l'identifian
 charge utile (à partir de l'octet 8), les deux entiers dans le boutisme annoncé par la page. La commande `cancelCall` (6)
 est cet en-tête seul, sans valeur ni charge utile, envoyé par le navigateur pour l'appel qu'il abandonne ; un identifiant
 nul, inconnu ou déjà répondu est ignoré, comme un message d'une autre taille.
+La commande `streamItem` (7) a la forme d'un retour portant exactement une valeur : un élément du flux qui répond à
+l'appel de cet identifiant. Un `streamItem` sans valeur ni charge utile ouvre le flux, avant son premier élément : il
+distingue un flux vide d'un callback qui ne rend rien. Un retour sans valeur termine le flux, un retour d'exception le
+fait échouer. La page lit un flux avec `cppStream`, et l'abandonne avec `cancelCall`.
 
 Les 16 bits d'origine s'épuisaient : un appel annulé réservait le sien jusqu'à une réponse qui pouvait ne jamais venir.
 Le recyclage après un abandon acquitté par l'autre côté a été écarté : il ajoute un message et un état de chaque côté,

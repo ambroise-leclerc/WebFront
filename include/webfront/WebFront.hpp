@@ -21,6 +21,7 @@
 #include "JsFunctionSender.hpp"
 #include "networking/TCPNetworkingStdnet.hpp"
 #include "ReadBinding.hpp"
+#include "Stream.hpp"
 #include "system/DefaultFS.hpp"
 #include "system/IndexFS.hpp"
 #include "system/WindowsCompat.hpp"
@@ -325,9 +326,16 @@ auto makeDeferredHandler(Function&& function) {
             state->first);
         // The callable is kept with the state until the sender completes: its coroutine refers to the callable's captures,
         // which must outlive a registration released meanwhile (a space destroyed while the call runs).
-        return networking::ex::let_value(networking::ex::just(std::move(state), callable), [sender = std::move(sender)](auto&, auto&) mutable {
-            return std::move(sender);
-        });
+        if constexpr (is_stream<decltype(sender)>::value) {
+            // The producer of a stream may refer to the arguments and to the callable too: they live as long as it does.
+            sender.produce = [state = std::move(state), callable, produce = std::move(sender.produce)](auto out) {
+                return produce(std::move(out));
+            };
+            return sender;
+        } else
+            return networking::ex::let_value(networking::ex::just(std::move(state), callable), [sender = std::move(sender)](auto&, auto&) mutable {
+                return std::move(sender);
+            });
     };
 }
 
@@ -482,6 +490,28 @@ websocket::Frame<Net> encodeValueFrame(msg::CallId callId, const Value& value) {
     websocket::Frame<Net> frame{std::span(reinterpret_cast<const std::byte*>(result.header().data()), result.header().size())};
     if constexpr (!std::is_void_v<Value>)
         result.encodeParameter(value, frame);
+    frame.freeze();
+    return frame;
+}
+
+/// A self-contained message carrying one value of the stream that answers `callId`; throws when it cannot be encoded.
+template <typename Net, http::BuffersPolicyType Policy, typename Value>
+websocket::Frame<Net> encodeStreamItem(msg::CallId callId, const Value& value) {
+    msg::StreamItem<Policy> item;
+    item.setCallId(callId);
+    websocket::Frame<Net> frame{std::span(reinterpret_cast<const std::byte*>(item.header().data()), item.header().size())};
+    item.encodeParameter(value, frame);
+    item.setParametersCount(1);
+    frame.freeze();
+    return frame;
+}
+
+/// A stream item of no value: it opens the stream that answers `callId`.
+template <typename Net, http::BuffersPolicyType Policy>
+websocket::Frame<Net> encodeStreamOpening(msg::CallId callId) {
+    msg::StreamItem<Policy> item;
+    item.setCallId(callId);
+    websocket::Frame<Net> frame{std::span(reinterpret_cast<const std::byte*>(item.header().data()), item.header().size())};
     frame.freeze();
     return frame;
 }
@@ -1560,29 +1590,37 @@ private:
     recordFunction(std::string_view functionName, const std::source_location& location, std::string_view scope = {}) {
         if constexpr (inspect::introspection) {
             constexpr bool           caller   = detail::takes_caller<UI, Args...>::value;
-            constexpr bool           deferred = detail::deferred_result<R>;
+            constexpr bool           streamed = detail::is_stream<std::remove_cvref_t<R>>::value;
+            constexpr bool           deferred = detail::deferred_result<R> || streamed;
             std::vector<std::string> parameters{inspect::typescriptType<Args>()...};
             if (caller)
                 parameters.erase(parameters.begin());  // the calling UI does not come from JavaScript
             std::string result;
-            if constexpr (deferred)
+            if constexpr (streamed)
+                result = inspect::typescriptType<typename std::remove_cvref_t<R>::value_type>();
+            else if constexpr (deferred)
                 result = detail::DeferredTypescript<std::remove_cvref_t<R>>::name();
             else
                 result = inspect::typescriptType<R>();
-            auto record = functionRegistry->prepare(functionName, inspect::typescriptSignature(parameters, result), caller, deferred, location, scope);
+            auto record =
+                functionRegistry->prepare(functionName, inspect::typescriptSignature(parameters, result, streamed), caller, deferred, location, scope);
             // The declarations of the page name bitsets apart from containers of bytes.
             const inspect::BitsetNaming naming;
             std::vector<std::string>    declared{inspect::typescriptType<Args>()...};
             if (caller)
                 declared.erase(declared.begin());
             std::string answered;
-            if constexpr (deferred)
+            if constexpr (streamed)
+                answered = inspect::typescriptType<typename std::remove_cvref_t<R>::value_type>();
+            else if constexpr (deferred)
                 answered = detail::DeferredTypescript<std::remove_cvref_t<R>>::name();
             else
                 answered = inspect::typescriptType<R>();
-            record->wholeSignature = inspect::typescriptWholeSignature(declared, answered);
+            record->wholeSignature = inspect::typescriptWholeSignature(declared, answered, streamed);
             (inspect::detail::declareStructures<Args>(record->structures), ...);
-            if constexpr (deferred)
+            if constexpr (streamed)
+                inspect::detail::declareStructures<typename std::remove_cvref_t<R>::value_type>(record->structures);
+            else if constexpr (deferred)
                 detail::DeferredTypescript<std::remove_cvref_t<R>>::declare(record->structures);
             else
                 inspect::detail::declareStructures<R>(record->structures);
@@ -2199,7 +2237,7 @@ private:
     /// The type-erased handler of a C++ function, as cppFunction<R, Args...> registers it.
     template <typename R, typename... Args>
     CppHandler makeCppHandler(auto&& function, std::shared_ptr<inspect::FunctionRecord> record = {}) {
-        if constexpr (detail::deferred_result<R>)
+        if constexpr (detail::deferred_result<R> || detail::is_stream<std::remove_cvref_t<R>>::value)
             return makeDeferredHandler<R, Args...>(std::forward<decltype(function)>(function), std::move(record));
         else if constexpr (detail::takes_caller<UI, Args...>::value)
             return makeCallerHandler<R, Args...>(std::forward<decltype(function)>(function), std::move(record));
@@ -2217,10 +2255,24 @@ private:
     /// (shutdown stops and joins it). The answer is sent on the server context.
     template <typename R, typename... Args>
     CppHandler makeDeferredHandler(auto&& function, std::shared_ptr<inspect::FunctionRecord> record) {
+        constexpr bool streamed = detail::is_stream<std::remove_cvref_t<R>>::value;
         // Naming the value type checks the contract at registration: one value at most, one kind of value completion.
-        using DeferredValue [[maybe_unused]] = detail::deferred_value_t<R>;
-        const auto start                     = [this, record = std::move(record)](auto invoke, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) {
-            this->startDeferred(std::move(invoke), link, callId, caller, record);
+        if constexpr (!streamed) {
+            using DeferredValue [[maybe_unused]] = detail::deferred_value_t<R>;
+        }
+        const auto start = [this, record = std::move(record)](auto invoke, WebLink<Net, Policy>& link, msg::CallId callId, UI caller) {
+            if constexpr (streamed) {
+                std::weak_ptr<WebLink<Net, Policy>> to = findLink(caller.id(), deferredCallsOf(caller).second);
+                this->startDeferred(
+                    [this, invoke = std::move(invoke), to, callId]() mutable {
+                        return runStream(invoke(), to, callId);
+                    },
+                    link,
+                    callId,
+                    caller,
+                    record);
+            } else
+                this->startDeferred(std::move(invoke), link, callId, caller, record);
         };
         if constexpr (detail::takes_caller<UI, Args...>::value) {
             auto handler = registerDeferredHandler<Args...>(std::forward<decltype(function)>(function));
@@ -2250,6 +2302,59 @@ private:
     template <typename Caller, typename... Args>
     auto registerDeferredHandler(auto&& function) {
         return detail::makeDeferredHandler<Policy, Args...>(detail::adaptCaller<Caller>(std::forward<decltype(function)>(function)));
+    }
+
+    /// The producer of a stream, whose return ends it as the answer of the call.
+    template <typename T>
+    ResultTask<void> runStream(Stream<T> stream, std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId) {
+        // The opening mark, an item of no value: it tells an empty stream from a callback that returns nothing.
+        if (const auto link = to.lock(); link && callId != 0)
+            link->sendFrame(detail::encodeStreamOpening<Net, Policy>(callId));
+        const auto         window = stream.window;
+        std::exception_ptr failure;
+        try {
+            co_await stream.produce(StreamWriter<T>{[this, to, callId, window](T value) {
+                                                        return writeItem<T>(to, callId, std::move(value), window);
+                                                    },
+                                                    [this, to, callId](T value) {
+                                                        return publishItem<T>(to, callId, std::move(value));
+                                                    }});
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        // A published value still held back leaves before the end or the failure of the call.
+        if (const auto link = to.lock())
+            link->releaseLatest(streamKey(callId));
+        if (failure)
+            std::rethrow_exception(failure);
+    }
+
+    [[nodiscard]] static std::string streamKey(msg::CallId callId) {
+        return "webfront.stream." + std::to_string(callId);
+    }
+
+    template <typename T>
+    ResultTask<void> writeItem(std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId, T value, std::size_t window) {
+        const auto token = co_await networking::ex::read_env(networking::ex::get_stop_token);
+        if (token.stop_requested())
+            co_await networking::ex::just_stopped();
+        if (const auto link = to.lock(); link && callId != 0) {
+            link->releaseLatest(streamKey(callId));  // a published value held back goes before this one
+            link->sendFrame(detail::encodeStreamItem<Net, Policy>(callId, value));
+        } else
+            co_await networking::ex::just_stopped();  // nobody reads the stream any more
+        co_await detail::WritesAtMost<WebLink<Net, Policy>>{to, window};
+    }
+
+    template <typename T>
+    ResultTask<void> publishItem(std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId, T value) {
+        const auto token = co_await networking::ex::read_env(networking::ex::get_stop_token);
+        if (token.stop_requested())
+            co_await networking::ex::just_stopped();
+        if (const auto link = to.lock(); link && callId != 0)
+            link->sendLatest(std::make_shared<const websocket::Frame<Net>>(detail::encodeStreamItem<Net, Policy>(callId, value)), streamKey(callId), 1);
+        else
+            co_await networking::ex::just_stopped();
     }
 
     Task expireCall(std::weak_ptr<detail::PendingCalls<Policy>> calls, msg::CallId id, std::chrono::milliseconds delay) {

@@ -603,6 +603,93 @@ describe('WebFront browser integration', () => {
         expect(bridge.pendingCalls.size).toBe(0);
     });
 
+    it('reads a C++ stream in order to its end, through a hundred thousand values', async () => {
+        let expected = 0;
+        for await (const value of webFront.cppStream('countingStream')(100000, '')) {
+            if (value !== expected) break;
+            ++expected;
+        }
+        expect(expected).toBe(100000);
+        expect(webFront.pendingCalls.size).toBe(0);
+    }, 60000);
+
+    it('throws the failure of a stream after its values, with its code', async () => {
+        const values = [];
+        const error = await (async () => {
+            for await (const value of webFront.cppStream('countingStream')(3, 'no more')) values.push(value);
+        })().then(() => null, failure => failure);
+        expect(values).toEqual([0, 1, 2]);
+        expect(error?.code).toBe('stream:failed');
+    });
+
+    it('stops the C++ producer when the loop is left or the signal aborts', async () => {
+        const ended = () => webFront.cppFunction('abandonedCalls')();
+        const before = await ended();
+        const reaches = async count => {
+            for (let waits = 0; waits < 300 && await ended() < count; ++waits)
+                await new Promise(resolve => setTimeout(resolve, 10));
+            expect(await ended()).toBe(count);
+        };
+        const values = [];
+        for await (const value of webFront.cppStream('endlessStream')()) {
+            values.push(value);
+            if (values.length === 3) break;
+        }
+        expect(values).toEqual([0, 1, 2]);
+        await reaches(before + 1);
+
+        const controller = new AbortController();
+        const error = await (async () => {
+            for await (const value of webFront.cppStream('endlessStream', {signal: controller.signal})())
+                if (value === 2) controller.abort();
+        })().then(() => null, failure => failure);
+        expect(error?.name).toBe('AbortError');
+        await reaches(before + 2);
+
+        // A falsy reason is a reason all the same: the loop throws it rather than ending.
+        const falsy = new AbortController();
+        const reader = webFront.cppStream('endlessStream', {signal: falsy.signal})();
+        await reader.next();
+        falsy.abort(0);
+        await expectAsync(reader.next()).toBeRejectedWith(0);
+        await reaches(before + 3);
+        expect(webFront.pendingCalls.size).toBe(0);
+    });
+
+    it('keeps the latest value of a published stream, and refuses to read a stream as a single answer', async () => {
+        const values = [];
+        for await (const value of webFront.cppStream('publishingStream', {latest: true})(500)) values.push(value);
+        expect(values.at(-1)).toBe(499);
+        await expectAsync(webFront.cppFunction('countingStream')(5, '')).toBeRejectedWithError(/cppStream/);
+        await expectAsync(webFront.cppStream('integerInCpp')(1).next()).toBeRejectedWithError(/stream/);
+        await expectAsync(webFront.cppFunction('integerInCpp')(4)).toBeResolvedTo(4);
+
+        // An empty stream is a stream, and a callback that returns nothing is not one.
+        await expectAsync(webFront.cppStream('countingStream')(0, '').next()).toBeResolvedTo({value: undefined, done: true});
+        await expectAsync(webFront.cppFunction('countingStream')(0, '')).toBeRejectedWithError(/cppStream/);
+        await expectAsync(webFront.cppStream('releaseHeldEcho')().next()).toBeRejectedWithError(/stream/);
+    });
+
+    it('applies abort and return to what a finished stream still holds', async () => {
+        const finished = async () => {
+            for (let waits = 0; waits < 500 && webFront.pendingCalls.size; ++waits)
+                await new Promise(resolve => setTimeout(resolve, 10));
+        };
+        const controller = new AbortController();
+        const aborted = webFront.cppStream('countingStream', {signal: controller.signal})(3, '');
+        await aborted.next();
+        await finished();
+        controller.abort('enough');
+        await expectAsync(aborted.next()).toBeRejectedWith('enough');
+        await expectAsync(aborted.next()).toBeResolvedTo({value: undefined, done: true});
+
+        const returned = webFront.cppStream('countingStream')(1, 'never read');
+        await returned.next();
+        await finished();
+        await returned.return();
+        await expectAsync(returned.next()).toBeResolvedTo({value: undefined, done: true});
+    });
+
     it('rejects a pending deferred call when its browser connection closes', async () => {
         const bridge = new WebFrontBridge();
         await bridge.ready;

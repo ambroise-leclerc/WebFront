@@ -11,6 +11,7 @@
         functionReturn: 4,
         domBatch: 5,
         cancelCall: 6,
+        streamItem: 7,
     });
 
     const TextCommand = Object.freeze({debugLog: 0, injectScript: 1});
@@ -407,6 +408,9 @@
             case Command.functionReturn:
                 this.handleFunctionReturn(view);
                 break;
+            case Command.streamItem:
+                this.handleStreamItem(view);
+                break;
             default:
                 throw new Error(`Unsupported WebFront command ${view.getUint8(0)}`);
             }
@@ -514,6 +518,49 @@
                 }
                 pending.reject(error);
             }
+        }
+
+        /// One value of a stream; its functionReturn ends it.
+        handleStreamItem(message) {
+            requireBytes(message, 0, headerBytes, "stream item header");
+            const callId = message.getUint32(4, this.littleEndian);
+            const pending = this.pendingCalls.get(callId);
+            if (!pending) {
+                if (this.abandonedCallIds.has(callId))
+                    return;  // sent before C++ read that the stream was left
+                throw new Error(`Stream item has unknown call id ${callId}`);
+            }
+            try {
+                if (!pending.item)
+                    throw bridgeError(BridgeCode.malformed, `${pending.name} answers with a stream: read it with cppStream`);
+                const payloadSize = message.getUint32(8, this.littleEndian);
+                requireBytes(message, headerBytes, payloadSize, "stream item payload");
+                if (message.getUint8(1) === 0 && payloadSize === 0) {
+                    pending.opened = true;  // the answer is a stream, empty or not
+                    return;
+                }
+                if (message.getUint8(1) !== 1)
+                    throw bridgeError(BridgeCode.malformed, "A stream item carries one value");
+                pending.item(this.singleValue(new DataView(message.buffer, message.byteOffset + headerBytes, payloadSize), payloadSize, "Stream"));
+            } catch (error) {
+                this.abandonCall(callId, pending);
+                pending.reject(error);
+            }
+        }
+
+        /// Stops waiting for a sent call and tells C++, which stops what computes its answer. Never throws: the caller
+        /// settles `pending` next.
+        abandonCall(callId, pending) {
+            if (this.pendingCalls.get(callId) !== pending)
+                return false;
+            this.pendingCalls.delete(callId);
+            this.abandonedCallIds.add(callId);
+            try {
+                this.sendCancel(callId);
+            } catch (error) {
+                console.error("[WebFront cancel]", error);
+            }
+            return true;
         }
 
         /// Settles a pending call with the value, the exception or the absence of value that a return message carries.
@@ -700,7 +747,85 @@
             return (...args) => this.callCppFunction(name, args, options);
         }
 
-        callCppFunction(name, args, {signal, timeout = this.defaultTimeout} = {}) {
+        /// A function whose C++ callback returns a Stream: calling it gives an async iterator, which sends the call at its
+        /// first `next()`. Leaving a `for await` loop (`return()`) or aborting `options.signal` stops the C++ producer.
+        /// With `options.latest`, a value not read yet is replaced by the next one.
+        cppStream(name, options = {}) {
+            return (...args) => this.openStream(name, args, options);
+        }
+
+        openStream(name, args, {signal, latest = false}) {
+            // A queue in two arrays, as shift() would make draining a long backlog quadratic: values arrive in `arrived` and
+            // are read from the end of `reading`, which is `arrived` reversed.
+            let arrived = [], reading = [];
+            const readers = [];
+            const buffered = () => reading.length + arrived.length;
+            const drop = () => { arrived.length = 0; reading.length = 0; };
+            const take = () => {
+                if (!reading.length)
+                    [reading, arrived] = [arrived.reverse(), reading];
+                return reading.pop();
+            };
+            let started = false, ended = null, closed = false, callId = 0, pending = null;
+            const serve = () => {
+                // An abort drops what was not read, also once C++ has ended the stream, until the iterator is done.
+                if (signal?.aborted && !closed && (buffered() || (ended && !("error" in ended)))) {
+                    drop();
+                    ended = {error: signal.reason};
+                }
+                while (readers.length && (buffered() || ended)) {
+                    const reader = readers.shift();
+                    if (buffered())
+                        reader.resolve({value: take(), done: false});
+                    else if ("error" in ended) {
+                        reader.reject(ended.error);
+                        ended = {};  // an iterator throws once, then is done
+                        closed = true;
+                    } else {
+                        closed = true;
+                        reader.resolve({value: undefined, done: true});
+                    }
+                }
+            };
+            const finish = end => { ended ??= end; serve(); };
+            const start = () => {
+                started = true;
+                const item = value => {
+                    if (latest)
+                        drop();
+                    arrived.push(value);
+                    serve();
+                };
+                const sent = (id, call) => { callId = id; pending = call; };
+                this.callCppFunction(name, args, {signal, timeout: 0, item, sent}).then(
+                    value => finish(value === undefined && (!pending || pending.opened) ? {} : {error: bridgeError(BridgeCode.malformed, `${name} did not answer with a stream`)}),
+                    error => {
+                        if (signal?.aborted)
+                            drop();  // a stream given up: what was not read is dropped
+                        finish({error});
+                    });
+            };
+            return {
+                next: () => new Promise((resolve, reject) => {
+                    if (!started && !ended)
+                        start();
+                    readers.push({resolve, reject});
+                    serve();
+                }),
+                return: value => {
+                    drop();
+                    ended = {};  // also over a failure not read yet
+                    closed = true;
+                    serve();
+                    if (pending && this.abandonCall(callId, pending))
+                        pending.resolve(undefined);  // releases its listeners
+                    return Promise.resolve({value, done: true});
+                },
+                [Symbol.asyncIterator]() { return this; },
+            };
+        }
+
+        callCppFunction(name, args, {signal, timeout = this.defaultTimeout, item, sent} = {}) {
             return new Promise((resolve, reject) => {
                 if (this.probe)
                     [resolve, reject] = this.probe.call(name, resolve, reject);
@@ -728,7 +853,10 @@
                     for (const value of values)
                         cursor += this.encodeParameter(value, view, cursor);
                     const pending = {resolve, reject, name};
+                    if (item)
+                        pending.item = item;
                     this.pendingCalls.set(callId, pending);
+                    sent?.(callId, pending);
                     this.socket.send(buffer);
                     if (signal || timeout > 0)
                         this.boundCall(callId, pending, signal, timeout);
@@ -749,13 +877,8 @@
                 signal?.removeEventListener("abort", aborted);
             };
             const abandon = (reason, outcome) => {
-                if (this.pendingCalls.get(callId) !== pending)
-                    return;
-                this.pendingCalls.delete(callId);
-                this.abandonedCallIds.add(callId);
-                // Settled first: a socket that is closing must not leave the Promise pending because nothing can be sent.
-                pending.reject(reason, outcome);  // an inspector tells an expired call from a cancelled one
-                this.sendCancel(callId);
+                if (this.abandonCall(callId, pending))
+                    pending.reject(reason, outcome);  // an inspector tells an expired call from a cancelled one
             };
             const aborted = () => abandon(signal.reason, "cancelled");
             pending.resolve = value => { release(); resolve(value); };

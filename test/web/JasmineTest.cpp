@@ -488,6 +488,30 @@ private:
         }
         co_return code;
     }
+    /// The numbers from 0 to `count` - 1, then a failure when `failure` is not empty.
+    static Stream<uint32_t> countingStream(uint32_t count, string failure) {
+        return {[count, failure](StreamWriter<uint32_t> out) -> ResultTask<void> {
+            for (uint32_t value = 0; value < count; ++value)
+                co_await out.write(value);
+            if (!failure.empty())
+                throw BridgeError("stream:failed", failure);
+        }};
+    }
+    /// Numbers without end (thirty seconds at most): `ended` counts the producers destroyed.
+    static Stream<uint32_t> endlessStream(TestWF* app, atomic<int>* ended) {
+        return {[app, ended](StreamWriter<uint32_t> out) -> ResultTask<void> {
+            struct Ended {
+                atomic<int>& count;
+                ~Ended() {
+                    ++count;
+                }
+            } onEnd{*ended};
+            for (uint32_t value = 0; value < 3000; ++value) {
+                co_await out.write(value);
+                co_await app->resumeAfter(chrono::milliseconds(10));
+            }
+        }};
+    }
     static ResultTask<string> deferredEcho(TestWF* app, string value, int delayMs) {
         co_await app->resumeAfter(chrono::milliseconds(delayMs));
         co_return "deferred:" + value;
@@ -542,6 +566,18 @@ private:
         });
         webFront->cppFunction("unansweredByBrowser", [](TestWF::UI ui) {
             return unansweredByBrowser(ui);
+        });
+        webFront->cppFunction("countingStream", [](uint32_t count, const string& failure) {
+            return countingStream(count, failure);
+        });
+        webFront->cppFunction("endlessStream", [this] {
+            return endlessStream(webFront, &abandonedCalls);
+        });
+        webFront->cppFunction("publishingStream", [](uint32_t count) {
+            return Stream<uint32_t>{[count](StreamWriter<uint32_t> out) -> ResultTask<void> {
+                for (uint32_t value = 0; value < count; ++value)
+                    co_await out.publish(value);
+            }};
         });
         webFront->cppFunction("deferredEcho", [this](string value, int delayMs) {
             return deferredEcho(webFront, std::move(value), delayMs);

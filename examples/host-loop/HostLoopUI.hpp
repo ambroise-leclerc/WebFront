@@ -80,6 +80,17 @@ inline constexpr std::string_view page = R"js(
     const glass = chip("Glass and beams", "glass");
     const paused = chip("Pause", "paused");
     const stop = add(controls, "button", {name: "stop", textContent: "Stop the host"});
+    // A computation long enough to be followed: its progress comes as a stream of percentages.
+    const still = add(controls, "button", {name: "still", textContent: "Time a still"});
+    still.onclick = async () => {
+        still.disabled = true;
+        const started = performance.now();
+        try {
+            for await (const percent of webFront.cppStream("host.still")()) still.textContent = `Still ${percent} %`;
+            still.textContent = `Still in ${Math.round(performance.now() - started)} ms`;
+        } catch (error) { fail(error); }
+        still.disabled = false;
+    };
     const status = add(root, "p", {className: "status panel"});
     status.setAttribute("role", "status");
     const context = canvas.getContext("2d");
@@ -197,6 +208,21 @@ void install(App& app, Host& host) {
                 std::tuple{frame.computeMs, frame.copyMs, frame.packMs});
         };
         host.request(ui.id(), send, {framesPerSecond, drawMs, bridgeMs});
+    });
+    // One 640 x 480 still of the scene, computed on the server context a few rows at a time. Its window of 0 waits for each
+    // percentage to leave, which also lets the server serve everything else between two bands.
+    app.cppFunction("host.still", [] {
+        return webfront::Stream<std::uint32_t>{[](webfront::StreamWriter<std::uint32_t> progress) -> webfront::ResultTask<void> {
+                                                   const auto                 scene = sceneAt(0.F, false, 640, 480, 2);
+                                                   std::vector<std::uint32_t> pixels(static_cast<std::size_t>(scene.width * scene.height));
+                                                   for (int y = 0; y < scene.height; ++y) {
+                                                       for (int x = 0; x < scene.width; ++x)
+                                                           pixels[static_cast<std::size_t>(y * scene.width + x)] = pixel(scene, x, y);
+                                                       if ((y + 1) % 8 == 0)
+                                                           co_await progress.write(static_cast<std::uint32_t>(100 * (y + 1) / scene.height));
+                                                   }
+                                               },
+                                               0};
     });
     app.cppFunction("host.stop", [&host] {
         host.stop();

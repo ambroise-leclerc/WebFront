@@ -281,8 +281,9 @@ template <typename... T>
 }
 
 /// The signature of a function as a page declares it: `(a: number, b: string) => Promise<string>`. A call from JavaScript
-/// always returns a Promise, also for a function that returns nothing.
-[[nodiscard]] inline std::string typescriptWholeSignature(const std::vector<std::string>& parameters, std::string_view result) {
+/// always returns a Promise, also for a function that returns nothing; a `streamed` one is read with cppStream, whose call
+/// gives the iterable itself.
+[[nodiscard]] inline std::string typescriptWholeSignature(const std::vector<std::string>& parameters, std::string_view result, bool streamed = false) {
     std::string text = "(";
     for (std::size_t i = 0; i < parameters.size(); ++i) {
         if (i != 0)
@@ -293,12 +294,14 @@ template <typename... T>
             text += std::to_string(i / 26);
         text += ": " + parameters[i];
     }
+    if (streamed)
+        return text + ") => AsyncIterable<" + std::string(result) + ">";
     return text + ") => Promise<" + std::string(result) + ">";
 }
 
 /// typescriptWholeSignature(), cut to what the inspectors show.
-[[nodiscard]] inline std::string typescriptSignature(const std::vector<std::string>& parameters, std::string_view result) {
-    return boundedText(typescriptWholeSignature(parameters, result), maxSignatureBytes);
+[[nodiscard]] inline std::string typescriptSignature(const std::vector<std::string>& parameters, std::string_view result, bool streamed = false) {
+    return boundedText(typescriptWholeSignature(parameters, result, streamed), maxSignatureBytes);
 }
 
 // --- Numbers of a page -----------------------------------------------------------------------------------------
@@ -680,14 +683,21 @@ public:
         // A page of a space sees its functions before the application's: it states so by the type it gives webFront.
         if (!spaces.empty())
             text += "\ntype SpacePageFunctions<S extends keyof SpaceFunctions> = SpaceFunctions[S] & Omit<CppFunctions, keyof SpaceFunctions[S]>;\n";
+        const bool streams = text.contains("=> AsyncIterable<");
+        if (streams)
+            text += "\ntype WebFrontStreams<F> = { [K in keyof F]: F[K] extends (...args: never[]) => AsyncIterable<unknown> ? K : never }[keyof F];\n"
+                    "type WebFrontAnswers<F> = { [K in keyof F]: F[K] extends (...args: never[]) => Promise<unknown> ? K : never }[keyof F];\n";
         text                           += "\ninterface WebFrontBridge" + std::string(spaces.empty() ? "" : "<Functions = CppFunctions>") + " {\n";
         const std::string functionTable = spaces.empty() ? "CppFunctions" : "Functions";
         text                           += "    readonly ready: Promise<void>;\n"
                                           "    readonly bound: Promise<void>;\n"
-                                          "    cppFunction<K extends keyof "
-                                          + functionTable + ">(name: K, options?: { signal?: AbortSignal; timeout?: number }): " + functionTable
-                                          + "[K];\n"
-                                            "    defaultTimeout: number;\n"
+                                          "    cppFunction<K extends "
+                                          + (streams ? "WebFrontAnswers<" + functionTable + ">" : "keyof " + functionTable)
+                                          + ">(name: K, options?: { signal?: AbortSignal; timeout?: number }): " + functionTable + "[K];\n"
+                                          + (streams ? "    cppStream<K extends WebFrontStreams<" + functionTable
+                                                           + ">>(name: K, options?: { signal?: AbortSignal; latest?: boolean }): " + functionTable + "[K];\n"
+                                                     : std::string{})
+                                          + "    defaultTimeout: number;\n"
                                             "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
                                             "}\n"
                                             "\ndeclare const webFront: WebFrontBridge;\n";
