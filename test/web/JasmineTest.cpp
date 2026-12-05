@@ -28,6 +28,7 @@
 #include "../unit/BridgeStructsFixture.hpp"
 #include "../unit/FormsSettings.hpp"
 #include "RejectedWebSocketServer.hpp"
+#include "RestartableServer.hpp"
 
 #include <array>
 #include <atomic>
@@ -252,31 +253,9 @@ private:
     atomic<bool>                      echoHeld{false};  // heldEcho answers once releaseHeldEcho cleared it
     atomic<int>                       abandonedCalls{0};
     optional<RejectedWebSocketServer> rejectedWebSocket;
-#ifndef WEBFRONT_TEST_TLS_FIXTURE  // the specs of a second server are left to the plain variants
-    /// A second application a spec stops and starts again on the same port, to reconnect a bridge to it.
-    struct Restartable {
-        webfront::WebFront app;
-        thread             server;
-        explicit Restartable(webfront::WebFrontConfig config) : app(std::move(config)) {
-            app.cppFunction("pageId", [](webfront::WebFront::UI ui) {
-                return ui.pageId();
-            });
-            app.cppFunction("never", []() -> ResultTask<void> {
-                co_await webfront::networking::ex::just_stopped();
-            });
-            server = thread{[this] {
-                app.run();
-            }};
-        }
-        ~Restartable() {
-            app.stop();
-            server.join();
-        }
-    };
-    optional<Restartable> restartable;
-#endif
-    optional<TaskHandle> cancelledTask;
-    TestState            state;
+    webfront::test::RestartableServer restartable;
+    optional<TaskHandle>              cancelledTask;
+    TestState                         state;
     // The spaces of spaces-specs.mjs, created by the resolver on the server context; destroyed after the application.
     std::map<std::string, std::unique_ptr<TestWF::Space>, std::less<>> spaces;
     // Accessed only by callbacks on the server context. finish() runs after WfDriver joins app.shutdown().
@@ -602,18 +581,12 @@ private:
                     co_await out.publish(value);
             }};
         });
-#ifndef WEBFRONT_TEST_TLS_FIXTURE
         webFront->cppFunction("restartableStart", [this](const string& port, const string& origin) {
-            restartable.reset();
-            webfront::WebFrontConfig config{.port = port};
-            config.contentPolicy.bridgeAllowedOrigins = {origin};
-            restartable.emplace(std::move(config));
-            return string{restartable->app.port()};
+            return restartable.start(port, origin);
         });
         webFront->cppFunction("restartableStop", [this] {
-            restartable.reset();
+            restartable.stop();
         });
-#endif
         webFront->cppFunction("deferredEcho", [this](string value, int delayMs) {
             return deferredEcho(webFront, std::move(value), delayMs);
         });
