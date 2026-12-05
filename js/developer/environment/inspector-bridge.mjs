@@ -96,7 +96,7 @@ export function createBridgeMonitor({target, clock = () => performance.now(), no
     function follow(bridge) {
         const known = states.get(bridge);
         if (known) return known;
-        const state = {bridge, since: now(), pending: new Set(), tracked: new WeakSet(), rejections: [], rejected: 0, js: new Map(), jsOthers: 0,
+        const state = {bridge, since: now(), pending: new Set(), tracked: new WeakSet(), rejections: [], rejected: 0, expired: 0, cancelled: 0, js: new Map(), jsOthers: 0,
             // A bridge of a WebFront.js before #684 has no `probe` field, which it would never read: setting one would show
             // nothing. Its pending calls are then adopted at each read, without the history of what settled in between.
             probes: 'probe' in bridge, ready: null};
@@ -105,11 +105,15 @@ export function createBridgeMonitor({target, clock = () => performance.now(), no
             bridge.ready.then(() => { state.ready = {state: 'resolved', reason: ''}; },
                 error => { state.ready = {state: 'rejected', reason: rejectionReason(error)}; });
         }
-        const settle = (entry, failed, error) => {
+        // `outcome` is what WebFront.js says of a call it gave up itself: 'expired' or 'cancelled'.
+        const settle = (entry, failed, error, outcome) => {
             if (!state.pending.delete(entry)) return;
             if (!failed) return;
             ++state.rejected;
-            state.rejections.push({id: ++sequence, name: entry.name, reason: rejectionReason(error), at: now()});
+            if (outcome === 'expired') ++state.expired;
+            if (outcome === 'cancelled') ++state.cancelled;
+            const reason = rejectionReason(error);
+            state.rejections.push({id: ++sequence, name: entry.name, reason: outcome === 'cancelled' ? boundedText(`cancelled: ${reason}`) : reason, at: now()});
             if (state.rejections.length > limits.rejections) state.rejections.shift();
         };
         const track = (name, started, resolve, reject) => {
@@ -117,11 +121,11 @@ export function createBridgeMonitor({target, clock = () => performance.now(), no
             state.pending.add(entry);
             // The application's Promise is settled whatever the monitor does: an exception of the monitor (its clock, the
             // reason of a rejection) neither keeps a call pending nor stops the bridge rejecting the others when it closes.
-            const quietly = (failed, error) => {
-                try { settle(entry, failed, error); }
+            const quietly = (failed, error, outcome) => {
+                try { settle(entry, failed, error, outcome); }
                 catch { /* never the application's problem */ }
             };
-            const settlers = [value => { quietly(false); resolve(value); }, error => { quietly(true, error); reject(error); }];
+            const settlers = [value => { quietly(false); resolve(value); }, (error, outcome) => { quietly(true, error, outcome); reject(error, outcome); }];
             state.tracked.add(settlers[0]);
             return settlers;
         };
@@ -229,6 +233,8 @@ export function createBridgeMonitor({target, clock = () => performance.now(), no
                 since: followed.since,
                 pendingTotal: followed.pending.size,
                 rejectedTotal: followed.rejected,
+                expiredTotal: followed.expired,
+                cancelledTotal: followed.cancelled,
                 jsTotal: followed.js.size + (followed.jsOthers ? 1 : 0),
                 // Past the names it keeps, calls are counted without their name: how many other functions is not known.
                 jsSaturated: followed.jsOthers > 0,
@@ -255,9 +261,12 @@ export function interfaceTarget(frame) {
 
 /** The state of a page without a bridge. */
 export const emptyState = () => ({page: {label: '', path: ''}, ready: {state: 'none', reason: ''}, connection: 'none', since: 0,
-    history: true, pendingTotal: 0, rejectedTotal: 0, jsTotal: 0, jsSaturated: false, pending: [], rejections: [], jsFunctions: []});
+    history: true, pendingTotal: 0, rejectedTotal: 0, expiredTotal: 0, cancelledTotal: 0, jsTotal: 0, jsSaturated: false, pending: [], rejections: [], jsFunctions: []});
 
 // --- Rows ------------------------------------------------------------------------------------------------------
+
+/** What the panel adds about the calls the page gave up itself, among the rejected ones. */
+const givenUp = state => state.expiredTotal || state.cancelledTotal ? ` (${state.expiredTotal} expired, ${state.cancelledTotal} cancelled)` : '';
 
 /**
  * A state as the rows that cross the bridge, each `[kind, name, detail, number, number]`: one shape, so that they go as a
@@ -269,6 +278,7 @@ export function toRows(state) {
         ['ready', state.ready.state, state.ready.reason, 0, 0],
         ['connection', state.connection, '', state.history ? 0 : 1, 0],
         ['counts', '', '', state.pendingTotal, state.rejectedTotal],
+        ...(state.expiredTotal || state.cancelledTotal ? [['givenUp', '', '', state.expiredTotal, state.cancelledTotal]] : []),
         ['jsCount', '', '', state.jsTotal, state.jsSaturated ? 1 : 0],
         ...state.pending.map(call => ['pending', call.name, '', call.id, call.elapsed ?? -1]),
         ...state.rejections.map(rejection => ['rejected', rejection.name, rejection.reason, rejection.id, rejection.at]),
@@ -291,6 +301,7 @@ export function fromRows(rows) {
         else if (kind === 'ready') state.ready = {state: name, reason: detail};
         else if (kind === 'connection') Object.assign(state, {connection: name, history: first === 0});
         else if (kind === 'counts') Object.assign(state, {pendingTotal: first, rejectedTotal: second});
+        else if (kind === 'givenUp') Object.assign(state, {expiredTotal: first, cancelledTotal: second});
         else if (kind === 'jsCount') Object.assign(state, {jsTotal: first, jsSaturated: second !== 0});
         else if (kind === 'pending') state.pending.push({id: first, name, elapsed: second < 0 ? null : second});
         else if (kind === 'rejected') state.rejections.push({id: first, name, reason: detail, at: second});
@@ -453,7 +464,7 @@ export async function showBridgePanel({page, view, header, body, status, source}
         fields.ready.textContent = describeReady(state.ready);
         fields.ready.classList.toggle('rejected', state.ready.state === 'rejected');
         fields.connection.textContent = state.connection;
-        fields.counts.textContent = `${state.pendingTotal} pending, ${state.rejectedTotal} rejected since ${formatTime(state.since)}`;
+        fields.counts.textContent = `${state.pendingTotal} pending, ${state.rejectedTotal} rejected${givenUp(state)} since ${formatTime(state.since)}`;
         pending.render(filterRows(state.pending, search, ['name']));
         rejections.render(filterRows(state.rejections, search, ['name', 'reason']));
         called.render(filterRows(state.jsFunctions, search, ['name']));

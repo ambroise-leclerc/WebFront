@@ -18,10 +18,10 @@ function fakeWebFront({state = 'linked', readySettled = true, readyError = null}
                 if (bridge.probe) [resolve, reject] = bridge.probe.call(name, resolve, reject);
                 const id = nextId++;
                 bridge.pendingCalls.set(id, {resolve, reject, name});
-                const answer = method => value => {
+                const answer = method => (...values) => {
                     const pending = bridge.pendingCalls.get(id);
                     bridge.pendingCalls.delete(id);
-                    pending[method](value);
+                    pending[method](...values);
                 };
                 Object.assign(settle, {resolve: answer('resolve'), reject: answer('reject')});
             });
@@ -87,7 +87,7 @@ function fakeRelay({wanted = true, pageSize = 200} = {}) {
 
 const sampleState = () => ({
     page: {label: 'interface', path: '/app/'}, ready: {state: 'resolved', reason: ''}, connection: 'linked', since: 1_700_000_000_000,
-    history: true, pendingTotal: 2, rejectedTotal: 1, jsTotal: 1, jsSaturated: false,
+    history: true, pendingTotal: 2, rejectedTotal: 1, expiredTotal: 0, cancelledTotal: 0, jsTotal: 1, jsSaturated: false,
     pending: [{id: 3, name: 'app.save', elapsed: 1250}, {id: 4, name: 'app.load', elapsed: null}],
     rejections: [{id: 5, name: 'app.open', reason: 'app.missing: no such file', at: 1_700_000_001_000}],
     jsFunctions: [{id: 6, name: 'draw', calls: 12}],
@@ -218,6 +218,22 @@ describe('The panel of the bridge in the page', () => {
             bridge.probe = other;
             monitor.release();
             expect(bridge.probe).toBe(other);
+        });
+
+        it('tells the calls that expired and those that were cancelled apart from the other rejections', async () => {
+            const bridge = fakeWebFront(), time = manualTime();
+            const monitor = monitorOf(bridge, time);
+            monitor.read();
+            const calls = ['app.slow', 'app.dropped', 'app.failed'].map(name => bridge.call(name));
+            calls[0].reject(Object.assign(new Error('too late'), {code: 'webfront.timeout'}), 'expired');
+            calls[1].reject(new Error('aborted'), 'cancelled');
+            calls[2].reject(new Error('refused'));
+            await Promise.all(calls.map(call => expectAsync(call.promise).toBeRejected()));
+            const state = monitor.read();
+            expect([state.rejectedTotal, state.expiredTotal, state.cancelledTotal]).toEqual([3, 1, 1]);
+            expect(state.rejections.map(entry => entry.reason)).toEqual(['webfront.timeout: too late', 'cancelled: Error: aborted', 'refused']
+                .map(reason => jasmine.stringContaining(reason.split(': ').pop())));
+            expect(fromRows(toRows(state))).toEqual(jasmine.objectContaining({expiredTotal: 1, cancelledTotal: 1}));
         });
 
         it('tells the state of ready and of the connection', () => {

@@ -37,6 +37,7 @@
 #include <concepts>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -634,6 +635,9 @@ struct WebFrontConfig {
     RemoteFileTransport remoteFileTransport = RemoteFileTransport::refused;
     /// Allows the optional PtyPage component. Requires a literal loopback bind and a bridge policy limited to the application's Origin.
     bool allowPtyPages = false;
+    /// The delay after which a typed call to JavaScript (`jsFunction<R>`, `jsFunctionSender<R>`) that the browser has
+    /// not answered fails with `webfront.timeout`; zero, the default, waits until the answer or the disconnection.
+    std::chrono::milliseconds callTimeout{0};
     /// PEM identity for the optional HTTPS provider (webfront/tls/WebFront.hpp).
     std::shared_ptr<tls::Credentials> tlsCredentials{};
 };
@@ -817,6 +821,7 @@ private:
           windowOptions(std::move(config.window)),
           trustLoopbackClients(config.trustLoopbackClients),
           ptyPagesAllowed(config.allowPtyPages),
+          defaultCallTimeout(checkedCallDelay(config.callTimeout)),
           idsCounter(0) {
         // Links are created on the server thread, outside the lock: identifiers are only assigned here.
         httpServer.onUpgrade([this](typename Net::Socket&& socket, const http::UpgradeSpace& resolved) {
@@ -1034,6 +1039,36 @@ public:
     template <typename Rep, typename Period>
     [[nodiscard]] auto resumeAfter(std::chrono::duration<Rep, Period> duration) {
         return httpServer.resumeAfter(duration);
+    }
+
+    /// WebFrontConfig::callTimeout: the delay of a typed call to JavaScript that sets none of its own.
+    [[nodiscard]] std::chrono::milliseconds callTimeout() const noexcept {
+        return defaultCallTimeout;
+    }
+
+    /// A call delay needs the timer of the network provider: refused before anything is sent when there is none.
+    /// @throws std::logic_error for a positive delay without Net::ResumeAfter
+    static std::chrono::milliseconds checkedCallDelay(std::chrono::milliseconds delay) {
+        if constexpr (!requires(typename Net::Acceptor& acceptor) { Net::ResumeAfter(acceptor, std::chrono::milliseconds(1)); })
+            if (delay > std::chrono::milliseconds::zero())
+                throw std::logic_error("A call delay requires Net::ResumeAfter");
+        return delay;
+    }
+
+    /// Starts the delay of the registered call `id` to a browser: it fails with `webfront.timeout` if it is still
+    /// unanswered after `delay` (zero or less: no delay). For JsFunction and JsFunctionSender.
+    /// `delay` has passed checkedCallDelay().
+    void armCallDeadline(const std::weak_ptr<detail::PendingCalls<Policy>>& calls, msg::CallId id, std::chrono::milliseconds delay) {
+        const auto pending = calls.lock();
+        if (delay <= std::chrono::milliseconds::zero() || !pending)
+            return;
+        if constexpr (requires(typename Net::Acceptor& acceptor) { Net::ResumeAfter(acceptor, std::chrono::milliseconds(1)); }) {
+            // One task of the application per bounded call, stopped as soon as the call ends.
+            const auto handle = spawn(expireCall(calls, id, delay));
+            pending->arm(id, [handle] {
+                handle.requestStop();
+            });
+        }
     }
 
     void run() {
@@ -1537,7 +1572,7 @@ private:
             auto record = functionRegistry->prepare(functionName, inspect::typescriptSignature(parameters, result), caller, deferred, location, scope);
             // The declarations of the page name bitsets apart from containers of bytes.
             const inspect::BitsetNaming naming;
-            std::vector<std::string> declared{inspect::typescriptType<Args>()...};
+            std::vector<std::string>    declared{inspect::typescriptType<Args>()...};
             if (caller)
                 declared.erase(declared.begin());
             std::string answered;
@@ -2217,6 +2252,14 @@ private:
         return detail::makeDeferredHandler<Policy, Args...>(detail::adaptCaller<Caller>(std::forward<decltype(function)>(function)));
     }
 
+    Task expireCall(std::weak_ptr<detail::PendingCalls<Policy>> calls, msg::CallId id, std::chrono::milliseconds delay) {
+        co_await resumeAfter(delay);
+        if (const auto pending = calls.lock())
+            pending->expire(
+                id,
+                std::make_exception_ptr(detail::makeBridgeError(bridge_code::timeout, std::format("The call timed out after {} ms", delay.count()))));
+    }
+
     /// Claims the call identifier, then calls the callback and hands the sender it returned to a task that answers when it
     /// completes. The claim comes first: a call refused as a duplicate, or on a closed connection, never runs the callback.
     template <typename Invoke>
@@ -2348,6 +2391,7 @@ private:
     const std::string                       viewSecret = detail::newViewSecret();  // this launch's proof of an embedded view
     const bool                              trustLoopbackClients;
     const bool                              ptyPagesAllowed;
+    const std::chrono::milliseconds         defaultCallTimeout;
     bool                                    developerEnvironment = false;
     mutable std::mutex                      watchRegistryMutex;
     std::shared_ptr<inspect::WatchRegistry> watchRegistry;  // set once by enableInspectors(), read by watch() from any thread
@@ -2576,6 +2620,17 @@ private:
                 // The link is running this handler: it is released afterwards, by a task on the server context.
                 // During shutdown the task is refused and the link goes with the application.
                 static_cast<void>(httpServer.startTask(releaseLink(event.webLinkId)));
+                break;
+            }
+            case WebLinkEvent::Code::cppFunctionCancelled: {
+                std::shared_ptr<detail::DeferredCalls> calls;
+                {
+                    std::scoped_lock lock{linksMutex};
+                    if (const auto found = webLinks.find(event.webLinkId); found != webLinks.end() && !found->second.closed)
+                        calls = found->second.deferredCalls;
+                }
+                if (calls)
+                    calls->stop(event.callId);
                 break;
             }
             case WebLinkEvent::Code::cppFunctionCalled: {

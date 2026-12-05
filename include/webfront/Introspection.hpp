@@ -685,8 +685,9 @@ public:
         text                           += "    readonly ready: Promise<void>;\n"
                                           "    readonly bound: Promise<void>;\n"
                                           "    cppFunction<K extends keyof "
-                                          + functionTable + ">(name: K): " + functionTable
+                                          + functionTable + ">(name: K, options?: { signal?: AbortSignal; timeout?: number }): " + functionTable
                                           + "[K];\n"
+                                            "    defaultTimeout: number;\n"
                                             "    list<T>(items: readonly T[]): WebFrontList<T>;\n"
                                             "}\n"
                                             "\ndeclare const webFront: WebFrontBridge;\n";

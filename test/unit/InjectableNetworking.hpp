@@ -317,9 +317,13 @@ public:
 
 /// Mask a browser-to-server frame: by default a binary message in one frame (FIN set, opcode 2).
 inline std::vector<std::byte> clientFrame(std::span<const std::byte> payload, std::byte finAndOpcode = std::byte{0x82}) {
-    require(payload.size() < 126);
+    require(payload.size() < 65536);
     constexpr std::array<std::byte, 4> mask{std::byte{0x12}, std::byte{0x34}, std::byte{0x56}, std::byte{0x78}};
-    std::vector<std::byte>             frame{finAndOpcode, std::byte{static_cast<std::uint8_t>(0x80u | payload.size())}};
+    std::vector<std::byte>             frame{finAndOpcode};
+    if (payload.size() < 126)
+        frame.push_back(static_cast<std::byte>(0x80u | payload.size()));
+    else
+        frame.insert(frame.end(), {std::byte{0xfe}, static_cast<std::byte>(payload.size() >> 8), static_cast<std::byte>(payload.size() & 0xff)});
     frame.insert(frame.end(), mask.begin(), mask.end());
     for (std::size_t index = 0; index < payload.size(); ++index)
         frame.push_back(payload[index] ^ mask[index % mask.size()]);

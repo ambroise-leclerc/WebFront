@@ -43,7 +43,7 @@ using WebLinkId = uint16_t;
 using WebLinkGeneration = uint64_t;
 
 struct WebLinkEvent {
-    enum class Code { linked, closed, cppFunctionCalled };
+    enum class Code { linked, closed, cppFunctionCalled, cppFunctionCancelled };
 
     WebLinkEvent(Code eventCode, WebLinkId id, std::string message = {}, std::span<const std::byte> dataView = {}, msg::CallId correlationId = 0)
         : code(eventCode), webLinkId(id), text(std::move(message)), data(dataView), callId(correlationId) { }
@@ -331,6 +331,9 @@ private:
             case msg::Command::callFunction:
                 handleCallFunction(data);
                 break;
+            case msg::Command::cancelCall:
+                handleCancelCall(data);
+                break;
             case msg::Command::functionReturn:
                 completePending(*msg::FunctionReturn<Policy>::castFromRawData(data));
                 break;
@@ -361,6 +364,19 @@ private:
         if (proof.size() != handshakeProofSize)
             proof = {};
         eventsHandler({WebLinkEvent::Code::linked, id, std::string(reinterpret_cast<const char*>(proof.data()), proof.size())});
+    }
+
+    /// The browser no longer waits for a call: the application stops what still computes its answer.
+    void handleCancelCall(std::span<const std::byte> data) {
+        using Header = msg::FunctionCallHeader<msg::Command::cancelCall>;
+        Header header;
+        if (data.size() != sizeof(Header)) {
+            log::error("Ignoring a cancellation of {} bytes", data.size());
+            return;
+        }
+        std::memcpy(&header, data.data(), sizeof(Header));
+        if (header.callId != 0)
+            eventsHandler(WebLinkEvent(WebLinkEvent::Code::cppFunctionCancelled, id, {}, {}, header.callId));
     }
 
     void handleCallFunction(std::span<const std::byte> data) {

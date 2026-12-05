@@ -75,11 +75,13 @@ inline constexpr std::size_t maxNodeBytes    = 2048;
 /// The nodes a connection keeps of one watch, and the bytes of the snapshot of a full value.
 inline constexpr std::size_t maxMemoryNodes   = 10'000;
 inline constexpr std::size_t maxSnapshotBytes = 16 * 1024 * 1024;
+/// The header of a call or of an answer, which every message budget counts.
+inline constexpr std::size_t messageHeaderBytes = sizeof(msg::FunctionCallHeader<msg::Command::callFunction>);
 /// The smallest text an inspector must be able to write, whatever the policy.
 inline constexpr std::size_t minWriteTextBytes = 1024;
 /// What a write request takes besides its text, all its other arguments at their largest: the message header, the name
 /// `webfront.inspector.write`, two numbers, the path and the expected value.
-inline constexpr std::size_t writeRequestFixedBytes = 8 + (2 + 24) + 9 + 9 + (3 + maxPathBytes) + (3 + maxTextBytes);
+inline constexpr std::size_t writeRequestFixedBytes = messageHeaderBytes + (2 + 24) + 9 + 9 + (3 + maxPathBytes) + (3 + maxTextBytes);
 
 namespace detail {
 /// The longest string that, with its header of 2, 3 or 5 bytes, takes at most `room` bytes on the wire.

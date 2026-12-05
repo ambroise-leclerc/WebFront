@@ -87,13 +87,17 @@ public:
         std::function<void(const msg::FunctionReturn<Policy>&)> complete;
         std::function<void(std::exception_ptr)>                 reject;
         const void*                                             owner{};
+        std::function<void()>                                   disarm{};  // stops what would expire the call
     };
+
+    /// Identifiers are given from 1 to `last`, then again from 1. A smaller `last` lets a test reach the wrap.
+    explicit PendingCalls(msg::CallId last = std::numeric_limits<msg::CallId>::max()) noexcept : lastId(last) { }
 
     msg::CallId add(Call call) {
         std::lock_guard lock(mutex);
         if (closed)
             throw disconnectedError();
-        for (std::size_t attempts = 0; attempts < std::numeric_limits<msg::CallId>::max(); ++attempts) {
+        for (std::size_t attempts = 0; attempts < lastId; ++attempts) {
             const auto candidate = takeNextId();
             if (pending.contains(candidate))
                 continue;
@@ -104,11 +108,40 @@ public:
     }
 
     // Retain only the ID until the browser's late reply arrives. Reusing it earlier
-    // could complete a different call after the 16-bit correlation counter wraps.
+    // could complete a different call after the correlation counter wraps.
     void cancel(msg::CallId id, const void* owner = nullptr) {
-        std::lock_guard lock(mutex);
-        if (auto found = pending.find(id); found != pending.end() && found->second.owner == owner)
-            found->second = {};
+        Call released;  // destroyed, and disarmed, outside the lock
+        {
+            std::lock_guard lock(mutex);
+            if (auto found = pending.find(id); found != pending.end() && found->second.owner == owner)
+                released = std::exchange(found->second, {});
+        }
+        if (released.disarm)
+            released.disarm();
+    }
+
+    /// Gives a pending call the way to stop its delay, run once when the call ends otherwise; at once when it already did.
+    void arm(msg::CallId id, std::function<void()> disarm) {
+        {
+            std::lock_guard lock(mutex);
+            if (auto found = pending.find(id); found != pending.end() && found->second.reject) {
+                found->second.disarm = std::move(disarm);
+                return;
+            }
+        }
+        disarm();
+    }
+
+    /// The delay of a call passed: it fails with `error`, and its identifier is kept as a cancelled one's is.
+    void expire(msg::CallId id, std::exception_ptr error) {
+        Call expired;
+        {
+            std::lock_guard lock(mutex);
+            if (auto found = pending.find(id); found != pending.end() && found->second.reject)
+                expired = std::exchange(found->second, {});
+        }
+        if (expired.reject)
+            expired.reject(std::move(error));
     }
 
     bool complete(const msg::FunctionReturn<Policy>& result) {
@@ -121,6 +154,8 @@ public:
             call = std::move(found->second);
             pending.erase(found);
         }
+        if (call.disarm)
+            call.disarm();
         if (call.complete)
             call.complete(result);
         return true;
@@ -135,6 +170,8 @@ public:
         }
         for (auto& [id, call] : calls) {
             static_cast<void>(id);
+            if (call.disarm)
+                call.disarm();
             if (call.reject)
                 call.reject(error);
         }
@@ -149,12 +186,12 @@ public:
 private:
     // The wire reserves zero for calls without a result, including at counter wrap.
     msg::CallId takeNextId() noexcept {
-        const auto candidate = nextCallId++;
-        if (nextCallId == 0)
-            nextCallId = 1;
+        const auto candidate = nextCallId;
+        nextCallId           = candidate == lastId ? 1 : candidate + 1;
         return candidate;
     }
 
+    const msg::CallId           lastId;
     mutable std::mutex          mutex;
     std::map<msg::CallId, Call> pending;
     msg::CallId                 nextCallId{1};

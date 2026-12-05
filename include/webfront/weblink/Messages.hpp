@@ -40,7 +40,7 @@
 
 namespace webfront::msg {
 
-using CallId = std::uint16_t;
+using CallId = std::uint32_t;
 
 enum class JSEndian : uint8_t { little = 0, big = 1, mixed = little + big };
 enum class TxtOpcode : uint8_t { debugLog, injectScript };
@@ -49,9 +49,10 @@ enum class Command : uint8_t {
     handshake,
     ack,
     textCommand,
-    callFunction,    // 1:Command  1:ParamsCount 2:CallId  4:ParamsDataSize
-    functionReturn,  // 1:Command  1:ParamsCount 2:CallId  4:ParamsDataSize
+    callFunction,    // 1:Command  1:ParamsCount 2:Reserved  4:CallId  4:ParamsDataSize
+    functionReturn,  // 1:Command  1:ParamsCount 2:Reserved  4:CallId  4:ParamsDataSize
     domBatch,        // version 1, uint32 little-endian batch id, bounded DOM operation stream
+    cancelCall,      // the header of a call with no parameter and no payload: the browser abandons the call of that CallId
 };
 
 enum class CodedType : uint8_t {
@@ -493,12 +494,13 @@ public:
 /// Shared header layout for function call/return messages
 template <Command Cmd>
 struct FunctionCallHeader {
-    Command  command         = Cmd;
-    uint8_t  parametersCount = 0;  // parameter 0 is the function name so parametersCount is always at least 1
-    CallId   callId{};
-    uint32_t parametersDataSize = 0;
+    Command       command         = Cmd;
+    uint8_t       parametersCount = 0;  // parameter 0 is the function name so parametersCount is always at least 1
+    std::uint16_t reserved        = 0;  // zero: keeps the identifier and the size aligned
+    CallId        callId{};
+    uint32_t      parametersDataSize = 0;
 };
-static_assert(sizeof(FunctionCallHeader<Command::callFunction>) == 8, "FunctionCall header has to be 8 bytes long");
+static_assert(sizeof(FunctionCallHeader<Command::callFunction>) == 12, "FunctionCall header has to be 12 bytes long");
 
 /// Shared encode/decode logic for FunctionCall and FunctionReturn
 template <typename Derived, Command Cmd, http::BuffersPolicyType Policy>

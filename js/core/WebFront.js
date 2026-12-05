@@ -10,6 +10,7 @@
         callFunction: 3,
         functionReturn: 4,
         domBatch: 5,
+        cancelCall: 6,
     });
 
     const TextCommand = Object.freeze({debugLog: 0, injectScript: 1});
@@ -193,8 +194,12 @@
         malformed: "webfront.malformed",
         disconnected: "webfront.disconnected",
         cancelled: "webfront.cancelled",
+        timeout: "webfront.timeout",
     });
     const reservedPrefix = "webfront.";
+    // Calls and returns: command, count, two reserved bytes, a 32-bit call identifier and the size of the payload.
+    const headerBytes = 12;
+    const lastCallId = 0xffffffff;
     const validCode = /^[A-Za-z0-9._:-]{1,64}$/;
 
     /// The errors that WebFront made, or received from C++ with their code: only they may carry a reserved code to the other side.
@@ -269,6 +274,11 @@
             /// `call(name, resolve, reject)` returns the pair that settles a call to C++ in its place, and its `jsCall(name)`
             /// is told each JavaScript function that C++ calls. Without one the bridge records nothing.
             this.probe = null;
+            /// The delay in milliseconds after which a call to C++ without its own `timeout` rejects; 0 waits for ever.
+            this.defaultTimeout = 0;
+            /// The identifiers of abandoned calls that C++ has not answered: its work may still run, so they are not given to
+            /// another call. A late answer is dropped and frees its identifier.
+            this.abandonedCallIds = new Set();
             /// Why `ready` was rejected, null otherwise.
             this.readyError = null;
             this.readySettled = false;
@@ -423,14 +433,14 @@
         }
 
         callJsFunction(message) {
-            requireBytes(message, 0, 8, "function call header");
+            requireBytes(message, 0, headerBytes, "function call header");
             const count = message.getUint8(1);
-            const callId = message.getUint16(2, this.littleEndian);
+            const callId = message.getUint32(4, this.littleEndian);
             if (count === 0)
                 throw new Error("Function call has no function name");
-            const payloadSize = message.getUint32(4, this.littleEndian);
-            requireBytes(message, 8, payloadSize, "function call payload");
-            const payload = new DataView(message.buffer, message.byteOffset + 8, payloadSize);
+            const payloadSize = message.getUint32(8, this.littleEndian);
+            requireBytes(message, headerBytes, payloadSize, "function call payload");
+            const payload = new DataView(message.buffer, message.byteOffset + headerBytes, payloadSize);
             const [names, nameBytes] = this.decodeParameters(1, payload);
             const [parameters, parameterBytes] = this.decodeParameters(count - 1, payload, nameBytes);
             if (nameBytes + parameterBytes !== payloadSize)
@@ -483,11 +493,14 @@
         }
 
         handleFunctionReturn(message) {
-            requireBytes(message, 0, 8, "function return header");
-            const callId = message.getUint16(2, this.littleEndian);
+            requireBytes(message, 0, headerBytes, "function return header");
+            const callId = message.getUint32(4, this.littleEndian);
             const pending = this.pendingCalls.get(callId);
-            if (!pending)
+            if (!pending) {
+                if (this.abandonedCallIds.delete(callId))
+                    return;  // the answer to a call that was abandoned meanwhile
                 throw new Error(`Function return has unknown call id ${callId}`);
+            }
             this.pendingCalls.delete(callId);
 
             // A decode failure has to settle the pending call rather than escape into the socket handler,
@@ -506,9 +519,9 @@
         /// Settles a pending call with the value, the exception or the absence of value that a return message carries.
         settleReturn(pending, message) {
             const count = message.getUint8(1);
-            const payloadSize = message.getUint32(4, this.littleEndian);
-            requireBytes(message, 8, payloadSize, "function return payload");
-            const payload = new DataView(message.buffer, message.byteOffset + 8, payloadSize);
+            const payloadSize = message.getUint32(8, this.littleEndian);
+            requireBytes(message, headerBytes, payloadSize, "function return payload");
+            const payload = new DataView(message.buffer, message.byteOffset + headerBytes, payloadSize);
 
             if (this.carriesException(count, payloadSize, payload)) {
                 pending.reject(this.singleValue(payload, payloadSize, "Exception"));
@@ -681,11 +694,13 @@
             return new WebFrontList(items);
         }
 
-        cppFunction(name) {
-            return (...args) => this.callCppFunction(name, args);
+        /// `options.signal` (an AbortSignal) abandons the calls made through the function, which reject with its reason;
+        /// `options.timeout` rejects them with `webfront.timeout` after that many milliseconds (0 never does).
+        cppFunction(name, options = {}) {
+            return (...args) => this.callCppFunction(name, args, options);
         }
 
-        callCppFunction(name, args) {
+        callCppFunction(name, args, {signal, timeout = this.defaultTimeout} = {}) {
             return new Promise((resolve, reject) => {
                 if (this.probe)
                     [resolve, reject] = this.probe.call(name, resolve, reject);
@@ -693,23 +708,30 @@
                 try {
                     if (this.state !== "linked")
                         throw bridgeError(BridgeCode.disconnected, "WebFront bridge is not connected");
+                    if (signal?.aborted)
+                        throw signal.reason;
+                    if (!(timeout >= 0 && timeout <= 0x7fffffff))
+                        throw new RangeError("A call timeout is a number of milliseconds from 0 to 2147483647");
                     const values = [name, ...args];
                     if (values.length > 255)
                         throw new RangeError("A function call cannot contain more than 255 top-level values");
                     const payloadSize = values.reduce((size, value) => size + this.parameterSize(value), 0);
                     this.checkMessageSize(payloadSize);
-                    const buffer = new ArrayBuffer(8 + payloadSize);
+                    const buffer = new ArrayBuffer(headerBytes + payloadSize);
                     const view = new DataView(buffer);
                     callId = this.allocateCallId();
                     view.setUint8(0, Command.callFunction);
                     view.setUint8(1, values.length);
-                    view.setUint16(2, callId, this.littleEndian);
-                    view.setUint32(4, payloadSize, this.littleEndian);
-                    let cursor = 8;
+                    view.setUint32(4, callId, this.littleEndian);
+                    view.setUint32(8, payloadSize, this.littleEndian);
+                    let cursor = headerBytes;
                     for (const value of values)
                         cursor += this.encodeParameter(value, view, cursor);
-                    this.pendingCalls.set(callId, {resolve, reject, name});
+                    const pending = {resolve, reject, name};
+                    this.pendingCalls.set(callId, pending);
                     this.socket.send(buffer);
+                    if (signal || timeout > 0)
+                        this.boundCall(callId, pending, signal, timeout);
                 } catch (error) {
                     if (callId !== 0)
                         this.pendingCalls.delete(callId);
@@ -718,17 +740,55 @@
             });
         }
 
-        /// Refuses a message the C++ side would close the connection for: the 8-byte header and the payload together.
+        /// Abandons a sent call when its signal aborts or its delay passes, whichever comes before its answer.
+        boundCall(callId, pending, signal, timeout) {
+            const {resolve, reject} = pending;
+            let timer;
+            const release = () => {
+                clearTimeout(timer);
+                signal?.removeEventListener("abort", aborted);
+            };
+            const abandon = (reason, outcome) => {
+                if (this.pendingCalls.get(callId) !== pending)
+                    return;
+                this.pendingCalls.delete(callId);
+                this.abandonedCallIds.add(callId);
+                // Settled first: a socket that is closing must not leave the Promise pending because nothing can be sent.
+                pending.reject(reason, outcome);  // an inspector tells an expired call from a cancelled one
+                this.sendCancel(callId);
+            };
+            const aborted = () => abandon(signal.reason, "cancelled");
+            pending.resolve = value => { release(); resolve(value); };
+            pending.reject = (error, outcome) => { release(); reject(error, outcome); };
+            signal?.addEventListener("abort", aborted, {once: true});
+            if (timeout > 0)
+                timer = setTimeout(() => abandon(bridgeError(BridgeCode.timeout, `The call to ${pending.name} timed out after ${timeout} ms`), "expired"), timeout);
+            if (signal?.aborted)
+                aborted();  // aborted while the arguments were encoded, before the listener was there
+        }
+
+        /// Best effort: a connection that is closing stops the C++ work by itself.
+        sendCancel(callId) {
+            if (this.socket.readyState !== WebSocket.OPEN)
+                return;
+            const buffer = new ArrayBuffer(headerBytes);
+            const view = new DataView(buffer);
+            view.setUint8(0, Command.cancelCall);
+            view.setUint32(4, callId, this.littleEndian);
+            this.socket.send(buffer);
+        }
+
+        /// Refuses a message the C++ side would close the connection for: the header and the payload together.
         checkMessageSize(payloadSize) {
-            if (8 + payloadSize > this.maxMessageBytes)
-                throw new RangeError(`WebFront message of ${8 + payloadSize} bytes exceeds the maximum of ${this.maxMessageBytes} bytes`);
+            if (headerBytes + payloadSize > this.maxMessageBytes)
+                throw new RangeError(`WebFront message of ${headerBytes + payloadSize} bytes exceeds the maximum of ${this.maxMessageBytes} bytes`);
         }
 
         allocateCallId() {
-            for (let attempts = 0; attempts < 0xffff; ++attempts) {
+            for (let attempts = 0; attempts < lastCallId; ++attempts) {
                 const candidate = this.nextCallId;
-                this.nextCallId = this.nextCallId === 0xffff ? 1 : this.nextCallId + 1;
-                if (!this.pendingCalls.has(candidate))
+                this.nextCallId = this.nextCallId === lastCallId ? 1 : this.nextCallId + 1;
+                if (!this.pendingCalls.has(candidate) && !this.abandonedCallIds.has(candidate))
                     return candidate;
             }
             throw new Error("Too many outstanding WebFront calls");
@@ -738,13 +798,13 @@
             const values = value === undefined ? [] : [value];
             const payloadSize = values.reduce((size, item) => size + this.parameterSize(item), 0);
             this.checkMessageSize(payloadSize);
-            const buffer = new ArrayBuffer(8 + payloadSize);
+            const buffer = new ArrayBuffer(headerBytes + payloadSize);
             const view = new DataView(buffer);
             view.setUint8(0, Command.functionReturn);
             view.setUint8(1, values.length);
-            view.setUint16(2, callId, this.littleEndian);
-            view.setUint32(4, payloadSize, this.littleEndian);
-            let cursor = 8;
+            view.setUint32(4, callId, this.littleEndian);
+            view.setUint32(8, payloadSize, this.littleEndian);
+            let cursor = headerBytes;
             for (const item of values)
                 cursor += this.encodeParameter(item, view, cursor);
             this.socket.send(buffer);
@@ -755,24 +815,24 @@
             const message = exceptionText(error);
             const code = new TextEncoder().encode(exceptionCode(error));
             const whole = new TextEncoder().encode(message);
-            // A message longer than the 16-bit length, or than what the maximum message size leaves after the 8-byte header, the
+            // A message longer than the 16-bit length, or than what the maximum message size leaves after the header, the
             // code and the two sizes, is cut before the first UTF-8 character that would not fit whole.
-            const room = Math.max(0, this.maxMessageBytes - 12 - code.length);
+            const room = Math.max(0, this.maxMessageBytes - headerBytes - 4 - code.length);
             let cut = Math.min(whole.length, 65535, room);
             while (cut > 0 && cut < whole.length && (whole[cut] & 0xc0) === 0x80)
                 --cut;
             const bytes = whole.subarray(0, cut);
-            const buffer = new ArrayBuffer(12 + code.length + bytes.length);
+            const buffer = new ArrayBuffer(headerBytes + 4 + code.length + bytes.length);
             const view = new DataView(buffer);
             view.setUint8(0, Command.functionReturn);
             view.setUint8(1, 1);
-            view.setUint16(2, callId, this.littleEndian);
-            view.setUint32(4, 4 + code.length + bytes.length, this.littleEndian);
-            view.setUint8(8, ParamType.exception);
-            view.setUint8(9, code.length);
-            new Uint8Array(buffer, 10).set(code);
-            view.setUint16(10 + code.length, bytes.length, this.littleEndian);
-            new Uint8Array(buffer, 12 + code.length).set(bytes);
+            view.setUint32(4, callId, this.littleEndian);
+            view.setUint32(8, 4 + code.length + bytes.length, this.littleEndian);
+            view.setUint8(headerBytes, ParamType.exception);
+            view.setUint8(headerBytes + 1, code.length);
+            new Uint8Array(buffer, headerBytes + 2).set(code);
+            view.setUint16(headerBytes + 2 + code.length, bytes.length, this.littleEndian);
+            new Uint8Array(buffer, headerBytes + 4 + code.length).set(bytes);
             this.socket.send(buffer);
         }
 
