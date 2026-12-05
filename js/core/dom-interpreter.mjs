@@ -376,8 +376,10 @@ export function installDomInterpreter(bridge = globalThis.webFront, extensions =
                 if (islands.get(name) !== token) return;
                 islands.delete(name);
                 const rootId = mounted.get(element);
-                // Revoked while the connection is lost: no later reconnection knows this island, so it is emptied now.
-                if (rootId !== undefined && bridge.connection === 'reconnecting') element.replaceChildren();
+                // Revoked while the connection is lost, for now or for good: no later reconnection knows this island, so it
+                // is emptied now.
+                if (rootId !== undefined && (bridge.connection === 'reconnecting' || bridge.connection === 'closed'))
+                    element.replaceChildren();
                 mounted.delete(element);
                 if (connected) bridge.cppFunction('wfDom.revoked')(name).catch(error => {
                     console.error('WebFront DOM island revocation failed', error);

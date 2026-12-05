@@ -1091,9 +1091,11 @@ describe('Reconnection of the bridge', () => {
             bridge.reconnect = {delay: 20, maxDelay: 100};
             bridge.onConnectionChange(connection => seen.push(connection));
             let lost = 0, regained = 0;
-            bridge.onDisconnect(() => ++lost);
+            let former, during;
+            bridge.onDisconnect(() => { ++lost; during = bridge.bound; });
             bridge.onReconnect(() => ++regained);
             await bridge.ready;
+            former = bridge.bound;
             expect(await bridge.cppFunction('pageId')()).toBe(bridge.pageId);
             const pendingCall = bridge.cppFunction('pageId')();
             await pendingCall;
@@ -1107,6 +1109,8 @@ describe('Reconnection of the bridge', () => {
             await until(() => bridge.connection === 'connected', 'the reconnection');
             expect(await bridge.cppFunction('pageId')()).toBe(bridge.pageId);
             expect([lost, regained]).toEqual([1, 1]);
+            // A handler of the loss already saw the binding to come, not the one of the lost connection.
+            expect(during).not.toBe(former);
             expect(seen).toEqual(['connected', 'reconnecting', 'connected']);
         } finally {
             bridge.reconnect = null;
@@ -1130,7 +1134,6 @@ describe('Reconnection of the bridge', () => {
             await until(() => stopped.connection === 'reconnecting', 'the loss of the connection');
             // Stopped while an attempt is under way: its `bound` settles too.
             clearTimeout(stopped.reconnectTimer);
-            stopped.renewBound();
             stopped.open();
             const bound = stopped.bound;
             stopped.reconnect = false;

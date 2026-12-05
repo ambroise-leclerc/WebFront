@@ -419,6 +419,9 @@
             const lost = this.connectionState === "connected";
             const options = this.reconnectOptions;
             const again = options && (lost || this.connectionState === "reconnecting") && this.attemptsMade < options.attempts;
+            // From now on `bound` is that of the connection to come: the former one no longer binds anything.
+            if (again)
+                this.renewBound();
             this.changeConnection(again ? "reconnecting" : "closed");
             if (lost)
                 this.notify("disconnect", error);
@@ -426,10 +429,7 @@
             if (again && this.reconnectOptions) {
                 const wait = Math.min(options.maxDelay, options.delay * 2 ** this.attemptsMade);
                 ++this.attemptsMade;
-                this.reconnectTimer = setTimeout(() => {
-                    this.renewBound();
-                    this.open();
-                }, wait / 2 + Math.random() * wait / 2);
+                this.reconnectTimer = setTimeout(() => this.open(), wait / 2 + Math.random() * wait / 2);
             }
         }
 
