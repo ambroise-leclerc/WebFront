@@ -258,6 +258,26 @@ describe('Optional wf React adapter', () => {
         } finally { frame.remove(); }
     }, 15000);
 
+    it('empties an island revoked while the connection is lost, so that it can be lent again', async () => {
+        const frame = await page(), pageWindow = frame.contentWindow, dom = pageWindow.dom;
+        try {
+            const element = frame.contentDocument.getElementById('root');
+            const release = dom.island('panel', element);
+            await dom.connect();
+            await call(frame, 'reactPanel');
+            await until(() => element.textContent === 'C++ island');
+            pageWindow.webFront.reconnect = {delay: 2000, maxDelay: 2000};
+            pageWindow.webFront.socket.close();
+            await until(() => pageWindow.webFront.connection === 'reconnecting');
+            release();
+            expect(element.childNodes.length).toBe(0);
+            dom.island('panel', element)();
+        } finally {
+            pageWindow.webFront.reconnect = null;
+            frame.remove();
+        }
+    });
+
     it('reports a bounded startup failure when the maintained example cannot observe its island', async () => {
         const frame = await exampleFrame(true);
         try {

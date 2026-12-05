@@ -1128,8 +1128,14 @@ describe('Reconnection of the bridge', () => {
             await until(() => limited.connection === 'closed', 'the last attempt');
             expect(limited.attemptsMade).toBe(2);
             await until(() => stopped.connection === 'reconnecting', 'the loss of the connection');
+            // Stopped while an attempt is under way: its `bound` settles too.
+            clearTimeout(stopped.reconnectTimer);
+            stopped.renewBound();
+            stopped.open();
+            const bound = stopped.bound;
             stopped.reconnect = false;
             expect(stopped.connection).toBe('closed');
+            await expectAsync(bound).toBeRejected();
             expect(() => { stopped.reconnect = {delay: -1}; }).toThrowError(RangeError);
         } finally {
             for (const bridge of bridges) bridge.reconnect = null;

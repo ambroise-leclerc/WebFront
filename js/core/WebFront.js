@@ -362,6 +362,8 @@
                     this.socket.onerror = null;
                     this.socket.close();
                     this.state = "closed";
+                    // Nothing else would settle the `bound` of the attempt given up.
+                    this.rejectBound(bridgeError(BridgeCode.disconnected, "WebFront stopped reconnecting"));
                     this.changeConnection("closed");
                 }
                 return;
