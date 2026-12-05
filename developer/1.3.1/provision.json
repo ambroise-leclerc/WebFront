@@ -1,0 +1,16 @@
+{
+  "format": 1,
+  "version": "1.3.1",
+  "environment": "./environment.tgz",
+  "integrity": "sha512-amMhg6xwdps5qaPbiKhNg6f+1Fk7jh20cf6KDxIW2Offw7+Mp9N2H2+HSpR6vCZKT6rtVEIiKCKez6aMDLfqtQ==",
+  "starters": {
+    "app": {
+      "archive": "app-starter.tgz",
+      "integrity": "sha512-FNdqWaH/goHc01GgRzXmLmwO6PxFZZGg2T3UThRTLO7RaExC0Fummt+aiRyx76sEm3yR8Apvt+6HcBr7ug/kLQ=="
+    },
+    "life": {
+      "archive": "life-starter.tgz",
+      "integrity": "sha512-NJJQe3KGQXfrTSgZCWe2Oh0LOgqpml28TD/HFyMq8lphxfQpbFYhi1qlyHPpdYaiTLBIL8m6x2Vl+lo/R5fYqA=="
+    }
+  }
+}
