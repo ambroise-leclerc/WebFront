@@ -12,14 +12,15 @@
 | 3.0 | 2026-10-13 | Acceptée | Ambroise Leclerc | HTTP et WebSocket convertis en coroutines attendant les senders réseau. | [1e765ca](https://github.com/ambroise-leclerc/WebFront/commit/1e765ca4275e4cfb9b4e7d68b204ce7d9261582c) |
 | 3.1 | 2026-10-16 | Acceptée | Ambroise Leclerc | Centralisation des en-têtes sender avant les macros CEF. | [ca9c35d](https://github.com/ambroise-leclerc/WebFront/commit/ca9c35d2c7a0acb2bc426d4a932cc04b21470a7b) |
 | 3.2 | 2026-10-26 | Proposée | Ambroise Leclerc | TCP_NODELAY sur chaque socket acceptée (#379). | [b3227f7](https://github.com/ambroise-leclerc/WebFront/commit/b3227f75876d7002428b170af230194fd2725a93) |
+| 3.3 | 2026-12-05 | Proposée | Ambroise Leclerc | Connexions HTTP/1.1 persistantes et bornées, attente d’inactivité par `ResumeAfter` (#765). | — |
 
 ## État et chronologie
 
-**Acceptée jusqu’à la version 3.1 ; version 3.2 proposée.**
+**Acceptée jusqu’à la version 3.1 ; versions 3.2 et 3.3 proposées.**
 Décision initiale : **2022-01-21** (version 1.0).
-Dernière révision proposée : **2026-10-26** (version 3.2).
-Le présent texte décrit la révision proposée ; la version 3.1 demeure la référence
-intégrée jusqu’à l’intégration et la validation de la version 3.2. Le tableau conserve
+Dernière révision proposée : **2026-12-05** (version 3.3).
+Le présent texte décrit les révisions proposées ; la version 3.1 demeure la référence
+intégrée jusqu’à l’intégration et la validation des versions 3.2 et 3.3. Le tableau conserve
 les états antérieurs.
 
 ## Contexte
@@ -72,6 +73,16 @@ standard C++.
 Que les en-têtes des senders soient centralisés dans `networking/SenderHeaders.hpp`, inclus
 avant CEF : ses macros peuvent casser les attributs des en-têtes stdexec. Les requêtes d’arrêt peuvent venir
 d’un autre thread, mais les opérations réseau se dénouent sur le thread du contexte.
+
+### Connexions persistantes (version 3.3)
+
+Une connexion HTTP/1.1 répond à une requête après l’autre, sans pipelining ni encodage
+`chunked`. Elle n’est conservée que si la requête n’a laissé aucun octet non lu, si la réponse
+a réussi et annonce sa longueur, et si les bornes (`KeepAliveOptions` : attente d’inactivité,
+requêtes par connexion, connexions inactives) le permettent. L’attente est bornée par
+`ResumeAfter` et annulée par le stop token du serveur ([ADR-006](ADR-006-taches-structurees-et-arret.md)) ;
+un provider sans `ResumeAfter` ferme après chaque réponse. La première requête d’une
+connexion reste sans délai de lecture : un navigateur ouvre des connexions d’avance.
 
 ## Options écartées et motifs
 

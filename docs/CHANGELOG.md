@@ -29,6 +29,7 @@ these entries stays in the GitHub releases and the Git history.
 - Answer the root path `/` from the application with `app.addRootRoute(handler)`, before the document root's `index.html`, while `/s/<id>/` of a family of spaces keeps serving it: a session lobby redirects `/` to a new session in one step (#740, `docs/SPACES.md`).
 
 ### Changed
+- HTTP/1.1 connections now persist between requests, bounded by `WebFrontConfig::keepAlive` (5 s idle, 100 requests, 64 idle connections); a client that reads a response until the connection closes must send `Connection: close` or read `Content-Length` bytes (#765, `docs/HTTP_ASSETS.md`).
 - The French and Chinese READMEs move to `docs/README.fr.md` and `docs/README.zh-CN.md`, so the repository root keeps only the files Git, GitHub, CMake and the agents need there (#752).
 
 ### Fixed

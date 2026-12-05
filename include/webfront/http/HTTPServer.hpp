@@ -22,12 +22,14 @@
 #include "Encodings.hpp"
 #include "GzipCache.hpp"
 #include "GzipExecutor.hpp"
+#include "KeepAlive.hpp"
 #include "MimeType.hpp"
 #include "Ranges.hpp"
 #include "WebSocket.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstring>
@@ -287,6 +289,8 @@ struct Response : Headers {
     };
     StatusCode  statusCode;
     std::string content;
+    /// Set by the server when the connection stays open after this response.
+    bool keepAlive = false;
 
     static Response getStatusResponse(StatusCode code) {
         Response response;
@@ -313,9 +317,9 @@ struct Response : Headers {
             buffers.push_back(Net::Buffer(header.value));
             buffers.push_back(Net::Buffer(crlf));
         }
-        // This server handles one HTTP request per socket. Prevent a browser from
-        // reusing it before shutdown is observed; upgraded WebSockets remain open.
-        if (statusCode != switchingProtocols)
+        // Announced before the socket is shut down, so that a browser does not reuse it; HTTP/1.1 connections persist
+        // otherwise, and upgraded WebSockets remain open.
+        if (statusCode != switchingProtocols && !keepAlive)
             buffers.push_back(Net::Buffer(std::string_view{"Connection: close\r\n"}));
         buffers.push_back(Net::Buffer(crlf));
         if (!content.empty())
@@ -1269,6 +1273,13 @@ public:
     Server& operator=(const Server&) = delete;
     Server& operator=(Server&&)      = delete;
 
+    /// The bounds of persistent connections; they apply to the requests answered from now on. A provider without
+    /// `ResumeAfter` cannot bound an idle wait: its connections close after every response. Call on the context's
+    /// thread, or before it runs.
+    void setKeepAlive(KeepAliveOptions options) noexcept {
+        keepAliveOptions = options;
+    }
+
     /// The bound port, including the OS-assigned port when constructed with "0".
     const std::string& port() const noexcept {
         return listeningPort;
@@ -1441,6 +1452,8 @@ private:
     BlockingWorker                                                            routeWorker{4};
     BlockingWorker                                                            fileWorker{2};
     std::function<void(typename Net::Socket&&, const UpgradeSpace&)>          upgradeHandler;
+    KeepAliveOptions                                                          keepAliveOptions;
+    std::atomic<std::size_t>                                                  idleConnections{0};
     mutable std::mutex                                                        mountsMutex;  // guards mounts, added from any thread
     std::vector<std::pair<std::string, std::shared_ptr<const MountResolver>>> mounts;
 
@@ -1555,8 +1568,38 @@ private:
         });
     }
 
-    // Sends a reply the server did not get from a route (a mount's refusal or redirection), then closes the connection.
-    networking::Task sendReply(typename Net::Socket& socket, bool head, RouteReply reply) {
+    /// What one request leaves to its connection.
+    struct Exchange {
+        std::size_t  answered = 0;      ///< Requests already answered on the connection.
+        bool         persist  = false;  ///< The connection waits for another request.
+        bool         upgraded = false;  ///< The socket goes to the WebSocket handler.
+        bool         ended    = false;  ///< Nothing more to do: the peer left, or the idle wait ran out.
+        UpgradeSpace space{};           ///< The space of an upgrade.
+    };
+
+    static constexpr bool boundsIdleConnections = requires(typename Net::Acceptor& a) { Net::ResumeAfter(a, std::chrono::milliseconds{1}); };
+
+    // Whether the response about to be sent leaves its connection open: the request allowed it, the response has a
+    // framed length and succeeded, and the bounds are not reached. Sets what toBuffers announces.
+    void decidePersistence(Response& response, bool requestAllows, Exchange& exchange) const {
+        response.keepAlive = boundsIdleConnections && requestAllows && !tasks.stopRequested() && static_cast<int>(response.statusCode) >= 200
+                             && static_cast<int>(response.statusCode) < 400 && response.getHeaderValue("Content-Length")
+                             && keepAliveOptions.idleTimeout.count() > 0 && exchange.answered + 1 < keepAliveOptions.maxRequests
+                             && idleConnections.load() < keepAliveOptions.maxIdleConnections;
+        exchange.persist   = response.keepAlive;
+    }
+
+    // Closes the connection after `delay` unless `settled` ends the wait first, by requesting `expired`.
+    networking::Task expireAfter(std::chrono::milliseconds                            delay,
+                                 std::shared_ptr<networking::ex::inplace_stop_source> expired,
+                                 std::shared_ptr<networking::ex::inplace_stop_source> settled) {
+        if constexpr (boundsIdleConnections)
+            co_await networking::ex::write_env(Net::ResumeAfter(acceptor, delay), networking::ex::prop{networking::ex::get_stop_token, settled->get_token()});
+        expired->request_stop();
+    }
+
+    // Sends a reply the server did not get from a route (a mount's refusal or redirection).
+    networking::Task sendReply(typename Net::Socket& socket, bool head, RouteReply reply, bool requestAllows, Exchange& exchange) {
         Response response;
         try {
             routing::validateReply(reply);
@@ -1576,10 +1619,13 @@ private:
         if (head)
             response.content.clear();
         addDeploymentHeaders(response);
+        decidePersistence(response, requestAllows, exchange);
         co_await Net::Send(socket, response.toBuffers<Net>());
-        if (!head && reply.body)
-            co_await streamBody(routeWorker, socket, std::move(reply.body), reply.contentLength, "Mount reply", true);
-        co_await closeResponse(socket);
+        if (!head && reply.body) {
+            bool complete = false;
+            co_await streamBody(routeWorker, socket, std::move(reply.body), reply.contentLength, "Mount reply", true, &complete);
+            exchange.persist = exchange.persist && complete;
+        }
     }
 
     void configureTransport(std::shared_ptr<tls::Credentials> credentials) {
@@ -1694,7 +1740,8 @@ private:
                                 std::function<std::size_t(std::span<char>)> body,
                                 std::optional<std::uint64_t>                length,
                                 std::string                                 label,
-                                bool                                        secret = false) {
+                                bool                                        secret   = false,
+                                bool*                                       complete = nullptr) {
         try {
             std::vector<char> chunk(Policy::emissionBufferSize);
             std::uint64_t     sent = 0;
@@ -1714,6 +1761,8 @@ private:
             }
             if (length && sent != *length)
                 throw std::length_error("The body is shorter than announced");
+            if (complete)
+                *complete = true;
         } catch (const std::exception& error) {
             // The message of a handler can quote the request path, which holds a token on a secret route.
             if (secret)
@@ -1737,7 +1786,8 @@ private:
                                 std::string_view      received,
                                 std::span<char>       buffer,
                                 std::string           label,
-                                bool                  secret) {
+                                bool                  secret,
+                                Exchange&             exchange) {
         const bool head = request.method == Request::Method::Head;
         const bool post = request.method == Request::Method::Post && match.route->postBodyLimit.has_value();
         RouteReply reply;
@@ -1761,6 +1811,8 @@ private:
         // when it did not come with the headers (then `view` is in the reception buffer of serve()); both live as long as this call.
         std::string      body;
         std::string_view view;
+        bool             bodyRead = false;  // the whole announced body of a POST was read
+        bool             unread   = false;  // bytes followed what this request owns: another request, never pipelined
         try {
             std::optional<Response::StatusCode> refusal;
             if (post) {
@@ -1780,7 +1832,8 @@ private:
                         co_await Net::Send(socket, proceed);
                     }
                     if (received.size() >= *length) {
-                        view = received.substr(0, *length);  // the body came with the headers; what follows would be another request
+                        view   = received.substr(0, *length);  // the body came with the headers; what follows would be another request
+                        unread = received.size() > *length;
                     } else {
                         // A single allocation for a small body; a large one grows with what the client really sends.
                         body.reserve(std::min<std::size_t>(*length, buffer.size()));
@@ -1788,16 +1841,17 @@ private:
                         while (body.size() < *length) {
                             const auto wanted = std::min<std::size_t>(*length - body.size(), buffer.size());
                             const auto count  = co_await Net::Receive(socket, Net::Buffer(buffer.data(), wanted));
-                            if (count == 0) {  // the client ended the connection before the announced length
-                                co_await closeResponse(socket);
+                            if (count == 0)  // the client ended the connection before the announced length
                                 co_return;
-                            }
                             body.append(buffer.data(), count);
                         }
                         view = body;
                     }
+                    bodyRead = true;
                 }
             }
+            if (!post)
+                unread = !received.empty();
             if (!head && request.method != Request::Method::Get && !post) {
                 response = Response::getStatusResponse(Response::methodNotAllowed);
                 response.headers.emplace_back("Allow", match.route->postBodyLimit ? "GET, HEAD, POST" : "GET, HEAD");
@@ -1837,10 +1891,13 @@ private:
         if (head)
             response.content.clear();                // an error page keeps its Content-Length; HEAD never has a body
         addDeploymentHeaders(response);
+        decidePersistence(response, !unread && allowsPersistence(request, bodyRead), exchange);
         co_await Net::Send(socket, response.toBuffers<Net>());
-        if (streaming)
-            co_await streamBody(routeWorker, socket, std::move(reply.body), reply.contentLength, std::move(label), secret);
-        co_await closeResponse(socket);
+        if (streaming) {
+            bool complete = false;
+            co_await streamBody(routeWorker, socket, std::move(reply.body), reply.contentLength, std::move(label), secret, &complete);
+            exchange.persist = exchange.persist && complete;
+        }
     }
 
     networking::Task serve(typename Net::Socket socket) {
@@ -1876,26 +1933,105 @@ private:
                 co_return;
             }
         }
+        std::array<char, Policy::receptionBufferSize> buffer;
+        Exchange                                      exchange;
+        for (;;) {
+            exchange.persist = false;
+            co_await serveExchange(socket, buffer, exchange);
+            if (exchange.ended || !exchange.persist)
+                break;
+            ++exchange.answered;
+        }
+        if (exchange.ended) {
+            // The peer left or the wait ran out: closing is a courtesy, and a connection already reset refuses it.
+            if (exchange.answered && !tasks.stopRequested()) {
+                try {
+                    co_await closeResponse(socket);
+                } catch (const std::exception& error) {
+                    log::debug("Closing an idle connection failed: {}", error.what());
+                }
+            }
+        } else if (!exchange.upgraded || tasks.stopRequested())
+            co_await closeResponse(socket);  // a stopped server hands nothing over: its drain would never end
+        else if (upgradeHandler)
+            upgradeHandler(std::move(socket), exchange.space);
+    }
+
+    // Reads the headers of a request. The first one waits as long as the connection lasts; the following ones are
+    // bounded by the idle timeout and counted among the idle connections.
+    networking::Task receiveRequest(typename Net::Socket& socket, std::span<char> buffer, Request& request, std::string_view& rest, Exchange& exchange) {
+        // `deadline` is the stop token of the reads: none for the first request, whose reads take the task's own.
+        std::shared_ptr<networking::ex::inplace_stop_source> expired, settled;
+        struct Forward {
+            networking::ex::inplace_stop_source& source;
+            void                                 operator()() noexcept {
+                source.request_stop();
+            }
+        };
+        std::optional<networking::ex::stop_callback_for_t<networking::ex::inplace_stop_token, Forward>> shutdown;
+        struct Waiting {
+            std::atomic<std::size_t>*                            count{};
+            std::shared_ptr<networking::ex::inplace_stop_source> settled{};
+            ~Waiting() {
+                if (count)
+                    --*count;
+                if (settled)
+                    settled->request_stop();
+            }
+        } waiting;
+        if (exchange.answered) {
+            expired = std::make_shared<networking::ex::inplace_stop_source>();
+            settled = std::make_shared<networking::ex::inplace_stop_source>();
+            shutdown.emplace(tasks.stopToken(), Forward{*expired});
+            ++idleConnections;
+            waiting.count   = &idleConnections;
+            waiting.settled = settled;
+            spawn(expireAfter(keepAliveOptions.idleTimeout, expired, settled));
+        }
+        while (!request.completed()) {
+            std::size_t received = 0;
+            if (!expired)
+                received = co_await Net::Receive(socket, Net::Buffer(buffer.data(), buffer.size()));
+            else {
+                try {
+                    received = co_await networking::ex::stopped_as_error(
+                        networking::ex::write_env(Net::Receive(socket, Net::Buffer(buffer.data(), buffer.size())),
+                                                  networking::ex::prop{networking::ex::get_stop_token, expired->get_token()}),
+                        std::make_error_code(std::errc::timed_out));
+                } catch (const std::exception&) {
+                    // An idle connection that expires, is stopped or fails ends without an answer.
+                    exchange.ended = true;
+                    co_return;
+                }
+            }
+            if (received == 0) {  // the client closed the connection
+                exchange.ended = true;
+                co_return;
+            }
+            const char* end  = buffer.data() + received;
+            const char* stop = request.consume(static_cast<const char*>(buffer.data()), end);
+            if (request.completed())
+                rest = std::string_view(stop, end);
+        }
+    }
+
+    // One request and its response.
+    networking::Task serveExchange(typename Net::Socket& socket, std::span<char> buffer, Exchange& exchange) {
+        UpgradeSpace&                                               space = exchange.space;
         Request                                                     request;
         std::optional<typename gzip::DecodeExecutor<Decode>::Lease> lease;
         std::unique_ptr<fs::File>                                   streamed;
         std::uint64_t                                               streamOffset = 0, streamLength = 0;
         bool                                                        head           = false;
         bool                                                        servicesTarget = false;
+        bool                                                        persistent     = false;  // the request allows another one
         Response                                                    response;
-        UpgradeSpace                                                space;  // the space resolved for a request under a mount
         try {
-            std::array<char, Policy::receptionBufferSize> buffer;
-            std::string_view                              rest;  // received after the headers, still in `buffer`: the start of a body
-            while (!request.completed()) {
-                const auto received = co_await Net::Receive(socket, Net::Buffer(buffer));
-                if (received == 0)
-                    co_return;  // the client closed the connection
-                const char* end  = buffer.data() + received;
-                const char* stop = request.consume(static_cast<const char*>(buffer.data()), end);
-                if (request.completed())
-                    rest = std::string_view(stop, end);
-            }
+            std::string_view rest;  // received after the headers, still in `buffer`: the start of a body
+            co_await receiveRequest(socket, buffer, request, rest, exchange);
+            if (exchange.ended)
+                co_return;
+            persistent = rest.empty() && allowsPersistence(request);
             std::shared_ptr<const RouteTable> spaceRoutes;
             std::string                       mountPrefix;  // the prefix of the mount of the request, if any
             std::string                       original;     // the target as it came, before a mount made it relative
@@ -1904,7 +2040,7 @@ private:
                     log::info("Received request {} under a mount: answered by its resolver ({})",
                               request.getMethodName(),
                               static_cast<int>(mounted->reply->status));
-                    co_await sendReply(socket, request.method == Request::Method::Head, std::move(*mounted->reply));
+                    co_await sendReply(socket, request.method == Request::Method::Head, std::move(*mounted->reply), persistent, exchange);
                     co_return;
                 }
                 space       = UpgradeSpace{std::move(mounted->space), std::move(mounted->target), {}};
@@ -1940,7 +2076,7 @@ private:
             if (match) {
                 const bool secret = match->route->secretPath || quietErrors;
                 auto       label  = shown(match->route->prefix);
-                co_await serveRoute(socket, std::move(request), std::move(*match), rest, buffer, std::move(label), secret);
+                co_await serveRoute(socket, std::move(request), std::move(*match), rest, buffer, std::move(label), secret, exchange);
                 co_return;
             }
             head                 = request.method == Request::Method::Head;
@@ -1985,8 +2121,11 @@ private:
         if (head)
             response.content.clear();  // an error page keeps its Content-Length; HEAD never has a body
         addDeploymentHeaders(response);
+        exchange.upgraded = response.statusCode == Response::switchingProtocols;
+        decidePersistence(response, persistent && !exchange.upgraded, exchange);
         co_await Net::Send(socket, response.toBuffers<Net>());
-        if (streamed)
+        if (streamed) {
+            bool complete = false;
             co_await streamBody(
                 fileWorker,
                 socket,
@@ -2005,11 +2144,10 @@ private:
                 },
                 streamLength,
                 "File response",
-                servicesTarget);
-        if (response.statusCode != Response::switchingProtocols || tasks.stopRequested())
-            co_await closeResponse(socket);  // a stopped server hands nothing over: its drain would never end
-        else if (upgradeHandler)
-            upgradeHandler(std::move(socket), space);
+                servicesTarget,
+                &complete);
+            exchange.persist = exchange.persist && complete;
+        }
     }
 };
 

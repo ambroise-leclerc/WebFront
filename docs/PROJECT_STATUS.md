@@ -177,7 +177,8 @@ are retained for investigation; diagnostics alone do not establish a correction.
   `AbortSignal` that stops the C++ `ResultTask`; futures have none. Already-dispatched JavaScript and
   synchronous callbacks continue running. Calls have no delay unless one is set (`timeout`,
   `WebFrontConfig::callTimeout`, `webFront.defaultTimeout`). See [asynchronous execution](ASYNC_EXECUTION.md).
-- HTTP serves one request per socket; WebSocket connections remain open. Accepted stdnet sockets
+- HTTP/1.1 connections persist within [bounds](HTTP_ASSETS.md#persistent-connections), without pipelining or chunked
+  encoding; the first request of a connection has no read timeout. WebSocket connections remain open. Accepted stdnet sockets
   enable `TCP_NODELAY`. Gzip fallback has bounded decoding, cache retention and worker admission;
   reads from filesystem providers remain synchronous on the I/O context. See [HTTP assets](HTTP_ASSETS.md).
 - The developer environment and `NativeDebugFS` are trusted development facilities, not sandboxes.

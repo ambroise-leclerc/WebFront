@@ -132,7 +132,7 @@ private:
 /// The whole answer of the server to one HTTP request.
 std::string httpGet(std::string_view port, std::string_view target) {
     LoopbackConnection connection{port};
-    connection.send("GET " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    connection.send("GET " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     connection.receiveUntilClosed();
     return connection.received();
 }

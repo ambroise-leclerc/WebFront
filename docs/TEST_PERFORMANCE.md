@@ -135,6 +135,19 @@ left out:
 Durations and coverage per file are not in this table: the JUnit reports of a run give the durations, and the coverage
 capture runs on Linux only.
 
+## Persistent HTTP connections (#765)
+
+Ninety 4 KiB responses of one route, fetched one after another by one `curl` 8.18.0 invocation over the loopback, median of
+15 runs of the summed transfer times; Release-like (`-O2`) server, Linux, Ryzen 9 3900X, 2026-12-05.
+
+| Transport | Closing after every response | Persistent connections |
+| --- | --- | --- |
+| HTTP | 25.0 ms, 90 connections | 15.8 ms, 1 connection |
+| HTTPS (ECDSA P-256) | 238.8 ms, 90 connections | 28.8 ms, 1 connection |
+
+This isolates the connection cost: it is not a measure of a browser loading the developer environment's page, which opens
+several connections in parallel and was not measured.
+
 ## Reading the durations
 
 The JUnit report of each pass (`build/test-results-<pass>.xml`) holds the duration of every case, and
