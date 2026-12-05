@@ -16,6 +16,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstddef>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -276,3 +277,48 @@ const Scenario persistenceRule{"A request allows persistence only when its frami
                                    require(!allows("GET / HTTP/2.0\r\n\r\n"));
                                    require(!allows("GET / HTTP/1.1\r\nconnection: Close\r\n\r\n"));
                                }};
+
+const Scenario noStaleSpace{"An upgrade on a reused connection takes the space of its own request only", [] {
+                                std::promise<std::string> upgraded;
+                                auto                      path = upgraded.get_future();
+                                Persisting                server("127.0.0.1", "0");
+                                server.mount("/s/", [](std::string_view) {
+                                    return MountAnswer{};
+                                });
+                                server.onUpgrade([&upgraded](Net::Socket&&, const UpgradeSpace& space) {
+                                    upgraded.set_value(space.path);
+                                });
+                                std::jthread thread([&] {
+                                    server.run();
+                                });
+                                struct Stop {
+                                    Persisting&   server;
+                                    std::jthread& thread;
+                                    ~Stop() {
+                                        server.stop();
+                                        thread.join();
+                                        server.drain();
+                                    }
+                                } stop{server, thread};
+                                Client client(server.port());
+                                client.send(get("/s/abc/WebFront.js", "Accept-Encoding: gzip\r\n"));
+                                require(!closing(client.response()));
+                                client.send("GET / HTTP/1.1\r\nHost: 127.0.0.1:" + server.port() + "\r\nOrigin: http://127.0.0.1:" + server.port()
+                                            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+                                require(path.wait_for(10s) == std::future_status::ready);
+                                requireEqual(path.get(), std::string{});
+                            }};
+
+const Scenario promisedBody{"A length announced without a body closes the connection", [] {
+                                Running running;
+                                auto    route = running.server.addRoute("/promise/", [](const RouteRequest&) {
+                                    RouteReply reply;
+                                    reply.contentLength = 5;
+                                    return reply;
+                                });
+                                Client  client(running.server.port());
+                                client.send(get("/promise/a"));
+                                const auto response = client.response();
+                                require(closing(response));
+                                require(client.closed());
+                            }};

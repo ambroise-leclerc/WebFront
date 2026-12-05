@@ -1568,6 +1568,34 @@ private:
         });
     }
 
+    /// One of the maxIdleConnections: taken when a response announces that its connection stays open, so that concurrent
+    /// responses cannot exceed the bound, and given back once the next request arrived or the connection ended.
+    class IdleSlot {
+    public:
+        IdleSlot()                           = default;
+        IdleSlot(const IdleSlot&)            = delete;
+        IdleSlot& operator=(const IdleSlot&) = delete;
+        ~IdleSlot() {
+            release();
+        }
+        bool take(std::atomic<std::size_t>& count, std::size_t limit) {
+            release();
+            if (count.fetch_add(1) >= limit) {
+                --count;
+                return false;
+            }
+            taken = &count;
+            return true;
+        }
+        void release() noexcept {
+            if (auto* count = std::exchange(taken, nullptr))
+                --*count;
+        }
+
+    private:
+        std::atomic<std::size_t>* taken = nullptr;
+    };
+
     /// What one request leaves to its connection.
     struct Exchange {
         std::size_t  answered = 0;      ///< Requests already answered on the connection.
@@ -1575,17 +1603,18 @@ private:
         bool         upgraded = false;  ///< The socket goes to the WebSocket handler.
         bool         ended    = false;  ///< Nothing more to do: the peer left, or the idle wait ran out.
         UpgradeSpace space{};           ///< The space of an upgrade.
+        IdleSlot     slot{};            ///< Held while the connection is kept for its next request.
     };
 
     static constexpr bool boundsIdleConnections = requires(typename Net::Acceptor& a) { Net::ResumeAfter(a, std::chrono::milliseconds{1}); };
 
     // Whether the response about to be sent leaves its connection open: the request allowed it, the response has a
     // framed length and succeeded, and the bounds are not reached. Sets what toBuffers announces.
-    void decidePersistence(Response& response, bool requestAllows, Exchange& exchange) const {
+    void decidePersistence(Response& response, bool requestAllows, Exchange& exchange) {
         response.keepAlive = boundsIdleConnections && requestAllows && !tasks.stopRequested() && static_cast<int>(response.statusCode) >= 200
                              && static_cast<int>(response.statusCode) < 400 && response.getHeaderValue("Content-Length")
                              && keepAliveOptions.idleTimeout.count() > 0 && exchange.answered + 1 < keepAliveOptions.maxRequests
-                             && idleConnections.load() < keepAliveOptions.maxIdleConnections;
+                             && exchange.slot.take(idleConnections, keepAliveOptions.maxIdleConnections);
         exchange.persist   = response.keepAlive;
     }
 
@@ -1619,7 +1648,7 @@ private:
         if (head)
             response.content.clear();
         addDeploymentHeaders(response);
-        decidePersistence(response, requestAllows, exchange);
+        decidePersistence(response, requestAllows && (head || reply.body || reply.contentLength.value_or(0) == 0), exchange);
         co_await Net::Send(socket, response.toBuffers<Net>());
         if (!head && reply.body) {
             bool complete = false;
@@ -1891,7 +1920,9 @@ private:
         if (head)
             response.content.clear();                // an error page keeps its Content-Length; HEAD never has a body
         addDeploymentHeaders(response);
-        decidePersistence(response, !unread && allowsPersistence(request, bodyRead), exchange);
+        // A length announced without a producer leaves the client waiting for bytes: the connection cannot be reused.
+        const bool promised = !head && !reply.body && reply.contentLength.value_or(0) != 0;
+        decidePersistence(response, !unread && !promised && allowsPersistence(request, bodyRead), exchange);
         co_await Net::Send(socket, response.toBuffers<Net>());
         if (streaming) {
             bool complete = false;
@@ -1970,11 +2001,8 @@ private:
         };
         std::optional<networking::ex::stop_callback_for_t<networking::ex::inplace_stop_token, Forward>> shutdown;
         struct Waiting {
-            std::atomic<std::size_t>*                            count{};
             std::shared_ptr<networking::ex::inplace_stop_source> settled{};
             ~Waiting() {
-                if (count)
-                    --*count;
                 if (settled)
                     settled->request_stop();
             }
@@ -1983,8 +2011,6 @@ private:
             expired = std::make_shared<networking::ex::inplace_stop_source>();
             settled = std::make_shared<networking::ex::inplace_stop_source>();
             shutdown.emplace(tasks.stopToken(), Forward{*expired});
-            ++idleConnections;
-            waiting.count   = &idleConnections;
             waiting.settled = settled;
             spawn(expireAfter(keepAliveOptions.idleTimeout, expired, settled));
         }
@@ -2013,11 +2039,13 @@ private:
             if (request.completed())
                 rest = std::string_view(stop, end);
         }
+        exchange.slot.release();
     }
 
     // One request and its response.
     networking::Task serveExchange(typename Net::Socket& socket, std::span<char> buffer, Exchange& exchange) {
-        UpgradeSpace&                                               space = exchange.space;
+        UpgradeSpace& space = exchange.space;
+        space               = {};  // nothing of the previous request of this connection: its space is not this one's
         Request                                                     request;
         std::optional<typename gzip::DecodeExecutor<Decode>::Lease> lease;
         std::unique_ptr<fs::File>                                   streamed;
