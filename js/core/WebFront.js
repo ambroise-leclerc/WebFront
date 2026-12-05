@@ -283,6 +283,15 @@
             /// Why `ready` was rejected, null otherwise.
             this.readyError = null;
             this.readySettled = false;
+            /// Names this page to C++ (`ui.pageId()`) in each of its handshakes: 32 hexadecimal characters drawn at this load.
+            /// A claim of the page, not a proof of who it is.
+            this.pageId = Array.from(global.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+            this.url = url;
+            this.connectionState = "connecting";
+            this.reconnectOptions = null;
+            this.reconnectTimer = null;
+            this.attemptsMade = 0;
+            this.listeners = {disconnect: new Set(), reconnect: new Set(), change: new Set()};
             this.readyPromise = new Promise((resolve, reject) => {
                 this.resolveReady = resolve;
                 this.rejectReady = reject;
@@ -292,16 +301,26 @@
             // gets its own independent settlement via .then()/.catch()/await on the same promise;
             // attaching a handler here doesn't consume or affect those.
             this.readyPromise.catch(() => {});
+            this.renewBound();
+            this.open();
+        }
+
+        /// The `bound` of the connection being opened: each one has its own browser client to bind.
+        renewBound() {
             this.boundPromise = new Promise((resolve, reject) => {
                 this.resolveBound = resolve;
                 this.rejectBound = reject;
             });
             this.boundPromise.catch(() => {});
-            this.socket = new WebSocket(url, "WebFront_0.1");
-            this.socket.binaryType = "arraybuffer";
-            this.socket.onopen = () => this.handshake();
-            this.socket.onmessage = event => this.onMessage(event.data);
-            this.socket.onclose = event => {
+        }
+
+        open() {
+            const socket = new WebSocket(this.url, "WebFront_0.1");
+            this.socket = socket;
+            socket.binaryType = "arraybuffer";
+            socket.onopen = () => this.handshake();
+            socket.onmessage = event => this.onMessage(event.data);
+            socket.onclose = event => {
                 const detail = event.wasClean ? `code=${event.code} reason=${event.reason}` : "connection lost";
                 const error = bridgeError(BridgeCode.disconnected, `WebFront connection closed: ${detail}`);
                 this.settleReadyRejected(error);
@@ -309,15 +328,107 @@
                 for (const pending of this.pendingCalls.values())
                     pending.reject(error);
                 this.pendingCalls.clear();
+                this.abandonedCallIds.clear();  // nothing of this connection will arrive any more
                 this.state = "closed";
                 console.log(`[WebFront close] ${detail}`);
+                this.closed(error);
             };
-            this.socket.onerror = () => {
+            socket.onerror = () => {
                 const error = new Error("WebFront connection failed");
                 this.settleReadyRejected(error);
                 this.rejectBound(error);
                 console.error("[WebFront socket error]", error);
             };
+        }
+
+        /// "connecting", "connected", "reconnecting" or "closed" (for good: no new attempt will be made).
+        get connection() {
+            return this.connectionState;
+        }
+
+        get reconnect() {
+            return this.reconnectOptions;
+        }
+
+        /// Opt in to reconnection: `true`, or `{attempts, delay, maxDelay}` (by default without limit, from 250 ms doubling
+        /// up to 10 s, each wait drawn between half of it and all of it). It applies to a connection that was linked, or is
+        /// still connecting for the first time and then links. `false` or null stops trying.
+        set reconnect(value) {
+            if (!value) {
+                this.reconnectOptions = null;
+                if (this.connectionState === "reconnecting") {
+                    clearTimeout(this.reconnectTimer);
+                    this.socket.onclose = null;
+                    this.socket.onerror = null;
+                    this.socket.close();
+                    this.state = "closed";
+                    this.changeConnection("closed");
+                }
+                return;
+            }
+            const {attempts = Infinity, delay = 250, maxDelay = 10000} = value === true ? {} : value;
+            if (!(attempts >= 1 && delay >= 0 && maxDelay >= delay && maxDelay <= 0x7fffffff))
+                throw new RangeError("A reconnection takes attempts of at least 1 and 0 <= delay <= maxDelay <= 2147483647 milliseconds");
+            this.reconnectOptions = {attempts, delay, maxDelay};
+        }
+
+        /// `handler(error)` each time a linked connection is lost. Returns what removes it.
+        onDisconnect(handler) {
+            return this.listen("disconnect", handler);
+        }
+
+        /// `handler()` each time the page is linked again, to a new `UI` on the C++ side. Returns what removes it.
+        onReconnect(handler) {
+            return this.listen("reconnect", handler);
+        }
+
+        /// `handler(connection)` each time `connection` changes. Returns what removes it.
+        onConnectionChange(handler) {
+            return this.listen("change", handler);
+        }
+
+        listen(kind, handler) {
+            if (typeof handler !== "function")
+                throw new TypeError("A connection handler is a function");
+            const entry = {handler};
+            this.listeners[kind].add(entry);
+            return () => { this.listeners[kind].delete(entry); };
+        }
+
+        notify(kind, value) {
+            for (const {handler} of [...this.listeners[kind]]) {
+                try {
+                    handler(value);
+                } catch (error) {
+                    console.error(`[WebFront ${kind} handler]`, error);
+                }
+            }
+        }
+
+        changeConnection(connection) {
+            if (this.connectionState === connection)
+                return;
+            this.connectionState = connection;
+            this.notify("change", connection);
+        }
+
+        /// A socket closed: tries again when asked to, for a page that had been linked.
+        closed(error) {
+            const lost = this.connectionState === "connected";
+            const options = this.reconnectOptions;
+            const again = options && (lost || this.connectionState === "reconnecting") && this.attemptsMade < options.attempts;
+            this.changeConnection(again ? "reconnecting" : "closed");
+            if (lost)
+                this.notify("disconnect", error);
+            // A handler may have stopped the reconnection.
+            if (again && this.reconnectOptions) {
+                const wait = Math.min(options.maxDelay, options.delay * 2 ** this.attemptsMade);
+                ++this.attemptsMade;
+                this.reconnectTimer = setTimeout(() => {
+                    this.renewBound();
+                    this.open();
+                }, wait / 2 + Math.random() * wait / 2);
+            }
         }
 
         /// Resolves once the WebSocket handshake is acknowledged, rejects if the initial connection
@@ -336,6 +447,7 @@
         /// Exchanges the one-time secret received through the bridge for the cookie of this client, then checks that the
         /// browser kept it. The secret is single use; the cookie is HttpOnly, so the page never reads it.
         async bindClient(secret) {
+            const resolve = this.resolveBound, reject = this.rejectBound;  // those of this connection
             // Absolute and pinned to the origin of the application: a <base href> in the page must never redirect the
             // one-time secret to another host, and a redirect must never carry it away.
             const base = global.location.origin + "/webfront/services/bind/";
@@ -347,10 +459,10 @@
                 if (!client) throw new Error("the server did not name the client");
                 const check = await fetch(base + "check/" + encodeURIComponent(client), pinned);
                 if (!check.ok) throw new Error("the browser refused the binding cookie");
-                this.resolveBound();
+                resolve();
             } catch (error) {
                 const failure = new Error(`WebFront could not bind this browser for reads: ${error.message || error}`);
-                this.rejectBound(failure);
+                reject(failure);
                 console.error("[WebFront binding]", failure);
             }
         }
@@ -372,7 +484,7 @@
             // out of the window when this script loaded, so the page does not keep reading it; the system browser has none.
             const secret = viewSecret;
             const header = [Command.handshake, nativeIsLittleEndian() ? 0 : 1];
-            for (let index = 0; index < secret.length; ++index) header.push(secret.charCodeAt(index) & 0x7f);
+            for (const character of secret + this.pageId) header.push(character.charCodeAt(0) & 0x7f);
             this.socket.send(new Uint8Array(header));
         }
 
@@ -385,8 +497,13 @@
                 if (this.state === "handshaking") {
                     this.littleEndian = view.getUint8(1) === 0;
                     this.state = "linked";
+                    const again = this.connectionState === "reconnecting";
+                    this.attemptsMade = 0;
                     this.readySettled = true;
-                    this.resolveReady();
+                    this.resolveReady();  // a no-op once settled
+                    this.changeConnection("connected");
+                    if (again)
+                        this.notify("reconnect");
                 }
                 break;
             case Command.textCommand:
@@ -450,6 +567,7 @@
             if (nameBytes + parameterBytes !== payloadSize)
                 throw new Error("Function call contains trailing payload data");
             this.probe?.jsCall(names[0]);
+            const asked = this.socket;
             let execution;
             try {
                 execution = this.executeFunction(names[0], parameters);
@@ -460,8 +578,8 @@
             // callId 0 means the caller is not waiting for anything, so there is nothing to send back.
             if (callId !== 0)
                 Promise.resolve(execution).then(
-                    value => this.reportCallSuccess(callId, value),
-                    error => this.sendFunctionError(callId, error));
+                    value => { if (this.socket === asked) this.reportCallSuccess(callId, value); },
+                    error => { if (this.socket === asked) this.sendFunctionError(callId, error); });
         }
 
         reportCallFailure(callId, error) {

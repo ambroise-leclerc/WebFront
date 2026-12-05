@@ -1068,3 +1068,44 @@ const Scenario inspectorRegistryAccess{
         });
       }
 };
+
+const Scenario pageIdentity{"A connection keeps the identity its page announced after the proof, if it is one", {"view-association"}, [] {
+                                const std::string id    = "0123456789abcdef0123456789abcdef";
+                                const auto        heard = [](const auto& payload) {
+                                    freshNetwork();
+                                    ViewApp     app{WebFrontConfig{.port = "0"}};
+                                    std::string announced = "none";
+                                    bool        embedded  = false;
+                                    app.onUIStarted([&](ViewApp::UI ui) {
+                                        announced = ui.pageId();
+                                        embedded  = ui.isEmbeddedView();
+                                    });
+                                    const auto proof = payload(app);
+                                    ViewSocket::receive(std::as_bytes(std::span(viewUpgradeRequest)));
+                                    msg::Handshake         handshake;
+                                    std::vector<std::byte> bytes(handshake.header().begin(), handshake.header().end());
+                                    for (const char c : proof)
+                                        bytes.push_back(static_cast<std::byte>(c));
+                                    ViewSocket::receive(testing::clientFrame(bytes));
+                                    app.shutdown();
+                                    return std::pair{announced, embedded};
+                                };
+                                then("it is read with or without the secret of an embedded view", [&] {
+                                    const auto alone = heard([&](ViewApp&) {
+                                        return id;
+                                    });
+                                    require(alone.first == id && !alone.second);
+                                    const auto after = heard([&](ViewApp& app) {
+                                        return testing::LaunchSecret<ViewApp>::of(app) + id;
+                                    });
+                                    require(after.first == id && after.second);
+                                });
+                                then("anything that is not 32 hexadecimal characters is ignored", [&] {
+                                    require(heard([](ViewApp&) {
+                                                return std::string(32, 'z');
+                                            }).first.empty());
+                                    require(heard([](ViewApp&) {
+                                                return std::string{"0123"};
+                                            }).first.empty());
+                                });
+                            }};

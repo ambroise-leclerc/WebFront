@@ -16,6 +16,7 @@
 | 2.7 | 2026-12-04 | Proposée | Ambroise Leclerc | Les arguments et résultats des appels s'étendent aux conteneurs de la bibliothèque standard, à `std::optional`, `std::variant` et `std::expected` (ADR-003 1.20, #757) ; les signatures TypeScript du registre les décrivent. | Branche `757-std-containers` |
 | 2.8 | 2026-12-04 | Proposée | Ambroise Leclerc | Délai de réponse optionnel dans les deux sens (`webfront.timeout`), abandon d’un appel JavaScript par `AbortSignal` avec arrêt du `ResultTask` C++, identifiants sur 32 bits (#759, ADR-003 1.22). | Branche `759-call-timeout-cancel` |
 | 2.9 | 2026-12-04 | Proposée | Ambroise Leclerc | Troisième forme d’appel de C++ vers la page : un callback rend un `Stream<T>`, lu par `cppStream` (#758). | Branche `758-typed-streams` |
+| 2.10 | 2026-12-05 | Proposée | Ambroise Leclerc | Reconnexion à la demande de la page, sans rejeu ; identité de page annoncée à chaque poignée de main (#760). | Branche `760-reconnect` |
 
 ## État et chronologie
 
@@ -79,6 +80,13 @@ plus de `window` trames en attente ; `publish` ne garde que la dernière valeur 
 jeton d'arrêt ; l'arrêt de l'application le joint (ADR-006). La contre-pression porte sur le réseau : les valeurs reçues
 qu'une page ne lit pas s'accumulent dans la page, sauf avec `{latest: true}`. Un générateur `co_yield` a été écarté : la
 fonction productrice est un `ResultTask<void>` ordinaire qui reçoit l'écrivain, sans nouveau type de coroutine.
+
+**Reconnexion.** La page la demande (`webFront.reconnect`), avec une attente exponentielle bornée et une gigue. Les
+appels en cours à la coupure sont rejetés et aucun n'est rejoué. Côté C++, la reconnexion est une nouvelle `UI` ; la page
+annonce dans chaque poignée de main une identité tirée à son chargement (`ui.pageId()`), que l'application peut utiliser
+pour rattacher son état. C'est une déclaration du client, jamais une autorisation. La preuve d'une vue embarquée est
+représentée à chaque poignée de main. Une identité conservée au-delà du rechargement (Web Locks) a été écartée du noyau :
+la page qui se recharge repart de zéro.
 
 ## Options écartées et motifs
 

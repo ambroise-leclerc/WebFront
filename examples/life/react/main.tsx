@@ -4,7 +4,13 @@ import {Island, createStore, useStore} from '@webfront/react';
 // The optional interpreter is served by WebFront, not bundled into the adapter.
 const interpreterUrl = '/webfront-dom.mjs';
 
-declare const webFront: {ready: Promise<void>; cppFunction(name: string): (...args: unknown[]) => Promise<unknown>};
+declare const webFront: {
+    ready: Promise<void>;
+    reconnect: unknown;
+    onDisconnect(handler: () => void): () => void;
+    onReconnect(handler: () => void): () => void;
+    cppFunction(name: string): (...args: unknown[]) => Promise<unknown>;
+};
 async function main() {
     const {installDomInterpreter} = await import(interpreterUrl);
     const dom = installDomInterpreter(webFront);
@@ -46,6 +52,17 @@ async function main() {
         }
         await dom.connect();
         await webFront.cppFunction('life.react.start')();
+        // Survive a lost connection: keep what the page showed then, and hand it to the new C++ session.
+        let kept: [Uint8Array, number, number] | null = null;
+        webFront.reconnect = true;
+        webFront.onDisconnect(() => { kept ??= store.getSnapshot(); });
+        webFront.onReconnect(() => void (async () => {
+            const [cells, generation] = kept ?? store.getSnapshot();
+            await dom.connect();
+            await webFront.cppFunction('life.react.start')();
+            await webFront.cppFunction('life.react.restore')(cells, generation);
+            kept = null;
+        })().catch(showError));
         root.render(<StrictMode><Life started={true}/></StrictMode>);
     } catch (error) {
         root.unmount();

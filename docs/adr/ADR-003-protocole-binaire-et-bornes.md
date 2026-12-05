@@ -28,6 +28,7 @@
 | 1.21 | 2026-12-04 | Proposée | Ambroise Leclerc | Structures nommées (#756) : un type décrit par `bridge::Struct<T>` (membres listés en C++23, ou réflexion C++26) est encodé comme le tuple de ses champs, sans code de fil ni changement du codec JavaScript ; bornes des champs numériques vérifiées au décodage C++ ; déclaration TypeScript en tuple étiqueté. | Branche `756-named-structs` |
 | 1.22 | 2026-12-04 | Proposée | Ambroise Leclerc | Identifiants d’appel sur 32 bits dans un en-tête de 12 octets (rupture de format, pré-alpha) ; commande `cancelCall` par laquelle le navigateur abandonne un appel ; code réservé `webfront.timeout` (#759). | Branche `759-call-timeout-cancel` |
 | 1.23 | 2026-12-04 | Proposée | Ambroise Leclerc | Flux typés : commande `streamItem`, un retour partiel d’un appel dont le `functionReturn` marque la fin (#758). | Branche `758-typed-streams` |
+| 1.24 | 2026-12-05 | Proposée | Ambroise Leclerc | La poignée de main porte, après la preuve de vue facultative, l’identité facultative de la page (32 caractères hexadécimaux) (#760). | Branche `760-reconnect` |
 
 ## État et chronologie
 

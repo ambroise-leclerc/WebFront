@@ -252,8 +252,29 @@ private:
     atomic<bool>                      echoHeld{false};  // heldEcho answers once releaseHeldEcho cleared it
     atomic<int>                       abandonedCalls{0};
     optional<RejectedWebSocketServer> rejectedWebSocket;
-    optional<TaskHandle>              cancelledTask;
-    TestState                         state;
+    /// A second application a spec stops and starts again on the same port, to reconnect a bridge to it.
+    struct Restartable {
+        webfront::WebFront app;
+        thread             server;
+        explicit Restartable(webfront::WebFrontConfig config) : app(std::move(config)) {
+            app.cppFunction("pageId", [](webfront::WebFront::UI ui) {
+                return ui.pageId();
+            });
+            app.cppFunction("never", []() -> ResultTask<void> {
+                co_await webfront::networking::ex::just_stopped();
+            });
+            server = thread{[this] {
+                app.run();
+            }};
+        }
+        ~Restartable() {
+            app.stop();
+            server.join();
+        }
+    };
+    optional<Restartable> restartable;
+    optional<TaskHandle>  cancelledTask;
+    TestState             state;
     // The spaces of spaces-specs.mjs, created by the resolver on the server context; destroyed after the application.
     std::map<std::string, std::unique_ptr<TestWF::Space>, std::less<>> spaces;
     // Accessed only by callbacks on the server context. finish() runs after WfDriver joins app.shutdown().
@@ -578,6 +599,16 @@ private:
                 for (uint32_t value = 0; value < count; ++value)
                     co_await out.publish(value);
             }};
+        });
+        webFront->cppFunction("restartableStart", [this](const string& port, const string& origin) {
+            restartable.reset();
+            webfront::WebFrontConfig config{.port = port};
+            config.contentPolicy.bridgeAllowedOrigins = {origin};
+            restartable.emplace(std::move(config));
+            return string{restartable->app.port()};
+        });
+        webFront->cppFunction("restartableStop", [this] {
+            restartable.reset();
         });
         webFront->cppFunction("deferredEcho", [this](string value, int delayMs) {
             return deferredEcho(webFront, std::move(value), delayMs);

@@ -6,7 +6,7 @@ WebFront is a C++23 header-only library for serving a browser UI from a C++ appl
 
 - JavaScript calls registered C++ callbacks with `webFront.cppFunction(name)(...)`. This always returns a Promise, even for a `void` C++ callback, and the Promise rejects on failure, so an ignored Promise can cause an unhandled rejection.
 - C++ calls browser functions with `ui.jsFunction(name)(arguments...)`, which is fire-and-forget and ignores the result, or with `ui.jsFunction<R>(name)(arguments...)`, which returns a `std::future<R>`. Only the untyped C++ form is fire-and-forget.
-- `webFront.ready` resolves after the WebSocket handshake acknowledgement and rejects if the initial connection fails or closes.
+- `webFront.ready` resolves after the WebSocket handshake acknowledgement and rejects if the initial connection fails or closes. A lost connection is opened again only when the page sets `webFront.reconnect`; nothing is replayed, C++ sees a new `UI`, and `ui.pageId()` (chosen by the page, no authentication) lets an application attach its state again.
 
 WebFront also ships a standalone developer environment (`NativeApp::bootstrap("developer")`): a terminal whose `wf` commands (`init`, `create`, `install`, `restore`, `run`, `exec`, `check`, `test`, `build`, `dev`, `preview`, `embed`, `list`, `why`, `info`, `help`) manage a project manifest and lock, compile TS/TSX, type-check, run Jasmine specs and generate the application's embedded provider, with no JavaScript runtime or package manager on the developer's machine. It is not a sandbox. See `docs/DEVELOPER_ENVIRONMENT.md`.
 

@@ -392,6 +392,23 @@ export function installDomInterpreter(bridge = globalThis.webFront, extensions =
             };
         },
     };
+    // A reconnection has a new C++ document, which knows nothing of this one: what the former mounted leaves the islands,
+    // and the page says it is ready again.
+    bridge.onReconnect?.(() => {
+        for (const {element} of islands.values()) if (mounted.has(element)) element.replaceChildren();
+        for (const group of listeners.values())
+            for (const entry of group.values()) entry.node.removeEventListener(entry.name, entry.listener);
+        listeners.clear();
+        nodes.clear();
+        names.length = 0;
+        nameBytes = 0;
+        mounted = new WeakMap();
+        pendingRevocations.clear();
+        connected = false;
+        connecting = null;
+        handshakeAcknowledged = false;
+        if (connectionRequested) api.connect().catch(error => console.error('WebFront DOM interpreter could not connect again', error));
+    });
     bridge.domBatchHandler = apply;
     return api;
 }

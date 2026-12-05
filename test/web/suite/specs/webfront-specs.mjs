@@ -1072,3 +1072,68 @@ describe('Bound HTTP reads', () => {
 afterAll(async () => { await webFront.cppFunction('specsFinished')(); });
 
 await notifyBrowserReady();
+
+describe('Reconnection of the bridge', () => {
+    const until = async (predicate, what) => {
+        for (let waits = 0; !predicate(); ++waits) {
+            if (waits === 1000) throw new Error(`timed out waiting for ${what}`);
+            await new Promise(resolve => setTimeout(resolve, 10));
+        }
+    };
+    const Bridge = () => webFront.constructor;
+
+    it('links again to a server stopped and restarted on its port, and says what happened', async () => {
+        if (location.protocol === 'https:') return pending('the second server of this spec is not a TLS one');
+        const port = await webFront.cppFunction('restartableStart')('0', location.origin);
+        const bridge = new (Bridge())(`ws://127.0.0.1:${port}/`);
+        const seen = [];
+        try {
+            bridge.reconnect = {delay: 20, maxDelay: 100};
+            bridge.onConnectionChange(connection => seen.push(connection));
+            let lost = 0, regained = 0;
+            bridge.onDisconnect(() => ++lost);
+            bridge.onReconnect(() => ++regained);
+            await bridge.ready;
+            expect(await bridge.cppFunction('pageId')()).toBe(bridge.pageId);
+            const pendingCall = bridge.cppFunction('pageId')();
+            await pendingCall;
+
+            await webFront.cppFunction('restartableStop')();
+            await until(() => bridge.connection === 'reconnecting', 'the loss of the connection');
+            const refused = await bridge.cppFunction('pageId')().then(() => null, error => error);
+            expect(refused?.code).toBe('webfront.disconnected');
+
+            await webFront.cppFunction('restartableStart')(port, location.origin);
+            await until(() => bridge.connection === 'connected', 'the reconnection');
+            expect(await bridge.cppFunction('pageId')()).toBe(bridge.pageId);
+            expect([lost, regained]).toEqual([1, 1]);
+            expect(seen).toEqual(['connected', 'reconnecting', 'connected']);
+        } finally {
+            bridge.reconnect = null;
+            bridge.socket.close();
+            await webFront.cppFunction('restartableStop')();
+        }
+    }, 30000);
+
+    it('gives up after its last attempt, and stops trying when told to', async () => {
+        if (location.protocol === 'https:') return pending('the second server of this spec is not a TLS one');
+        const port = await webFront.cppFunction('restartableStart')('0', location.origin);
+        const bridges = [new (Bridge())(`ws://127.0.0.1:${port}/`), new (Bridge())(`ws://127.0.0.1:${port}/`)];
+        const [limited, stopped] = bridges;
+        try {
+            limited.reconnect = {attempts: 2, delay: 10, maxDelay: 20};
+            stopped.reconnect = {delay: 5000, maxDelay: 5000};
+            await Promise.all(bridges.map(bridge => bridge.ready));
+            await webFront.cppFunction('restartableStop')();
+            await until(() => limited.connection === 'closed', 'the last attempt');
+            expect(limited.attemptsMade).toBe(2);
+            await until(() => stopped.connection === 'reconnecting', 'the loss of the connection');
+            stopped.reconnect = false;
+            expect(stopped.connection).toBe('closed');
+            expect(() => { stopped.reconnect = {delay: -1}; }).toThrowError(RangeError);
+        } finally {
+            for (const bridge of bridges) bridge.reconnect = null;
+            await webFront.cppFunction('restartableStop')();
+        }
+    }, 30000);
+});
