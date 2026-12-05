@@ -1625,6 +1625,7 @@ private:
         if constexpr (boundsIdleConnections)
             co_await networking::ex::write_env(Net::ResumeAfter(acceptor, delay), networking::ex::prop{networking::ex::get_stop_token, settled->get_token()});
         expired->request_stop();
+        co_return;  // a coroutine also for a provider without ResumeAfter, whose co_await is discarded (MSVC)
     }
 
     // Sends a reply the server did not get from a route (a mount's refusal or redirection).
