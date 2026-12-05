@@ -28,6 +28,7 @@
 #include "../unit/BridgeStructsFixture.hpp"
 #include "../unit/FormsSettings.hpp"
 #include "RejectedWebSocketServer.hpp"
+#include "RestartableServer.hpp"
 
 #include <array>
 #include <atomic>
@@ -252,6 +253,7 @@ private:
     atomic<bool>                      echoHeld{false};  // heldEcho answers once releaseHeldEcho cleared it
     atomic<int>                       abandonedCalls{0};
     optional<RejectedWebSocketServer> rejectedWebSocket;
+    webfront::test::RestartableServer restartable;
     optional<TaskHandle>              cancelledTask;
     TestState                         state;
     // The spaces of spaces-specs.mjs, created by the resolver on the server context; destroyed after the application.
@@ -578,6 +580,12 @@ private:
                 for (uint32_t value = 0; value < count; ++value)
                     co_await out.publish(value);
             }};
+        });
+        webFront->cppFunction("restartableStart", [this](const string& port, const string& origin) {
+            return restartable.start(port, origin);
+        });
+        webFront->cppFunction("restartableStop", [this] {
+            restartable.stop();
         });
         webFront->cppFunction("deferredEcho", [this](string value, int delayMs) {
             return deferredEcho(webFront, std::move(value), delayMs);

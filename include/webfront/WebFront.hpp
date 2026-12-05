@@ -208,6 +208,13 @@ public:
         return webFront->pathOf(webLinkId, generation);
     }
 
+    /// The identity the page of this connection announced: 32 hexadecimal characters it drew when it loaded, the same on
+    /// each of its reconnections, to give a page back its state. The client chooses it: it proves nothing, and must not
+    /// grant anything. Empty for a client that announces none. Still known to the closed handlers.
+    [[nodiscard]] std::string pageId() const {
+        return webFront->pageIdOf(webLinkId, generation);
+    }
+
     /// A read URL on `route` for this browser's connection: the page reads it with `<img>`, `<video>`, `fetch` or a
     /// download; `path` is what the route's handler receives (ReadGrant::rest). Unless `options.transferable`, the URL
     /// works only from the browser client of this connection and only while the connection is open; it stays valid for
@@ -1245,6 +1252,12 @@ private:
         std::scoped_lock lock{linksMutex};
         const auto       found = webLinks.find(id);
         return found != webLinks.end() && found->second.generation == generation ? found->second.path : std::string{};
+    }
+
+    [[nodiscard]] std::string pageIdOf(WebLinkId id, WebLinkGeneration generation) const {
+        std::scoped_lock lock{linksMutex};
+        const auto       found = webLinks.find(id);
+        return found != webLinks.end() && found->second.generation == generation ? found->second.pageId : std::string{};
     }
 
     [[nodiscard]] bool isLocalClient(WebLinkId id, WebLinkGeneration generation) const {
@@ -2521,8 +2534,9 @@ private:
         bool                                    viewAssociated = false;      // presented the launch secret of an embedded view
         bool                                    loopbackPeer   = false;      // peer address was the loopback (read only with trustLoopbackClients)
         std::shared_ptr<detail::DeferredCalls>  deferredCalls  = std::make_shared<detail::DeferredCalls>();  // calls a callback answers later
-        std::shared_ptr<SpaceState>             space{};  // the space the page was loaded in; null outside the spaces
-        std::string                             path{};   // the path of the upgrade, within the space (UI::path)
+        std::shared_ptr<SpaceState>             space{};   // the space the page was loaded in; null outside the spaces
+        std::string                             path{};    // the path of the upgrade, within the space (UI::path)
+        std::string                             pageId{};  // what the page announced in its handshake (UI::pageId)
     };
     std::map<WebLinkId, Connection>                webLinks;
     WebLinkId                                      idsCounter{0};
@@ -2640,8 +2654,9 @@ private:
                 {
                     std::scoped_lock lock{linksMutex};
                     if (auto found = webLinks.find(event.webLinkId); found != webLinks.end()) {
-                        found->second.stage = Connection::Stage::starting;
-                        space               = found->second.space;
+                        found->second.stage  = Connection::Stage::starting;
+                        found->second.pageId = event.page;
+                        space                = found->second.space;
                         // Raised once, never lowered: the secret is judged at the single handshake WebLink dispatches.
                         found->second.viewAssociated = found->second.viewAssociated || detail::viewSecretMatches(viewSecret, event.text);
                         bindKey                      = found->second.generation;

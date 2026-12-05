@@ -341,3 +341,27 @@ for await (const step of webFront.cppStream("progress")(100)) show(step);
 - As for any cancelled call, the page keeps the identifier of an abandoned stream until the connection closes, a few
   bytes each: C++ sends nothing for it, so nothing would say when it is free again.
 - The call is sent at the first `next()`. A stream has no delay: `defaultTimeout` does not apply to it.
+
+## Reconnection
+
+A lost connection stays lost unless the page asks otherwise:
+
+```js
+webFront.reconnect = true; // or {attempts: 20, delay: 250, maxDelay: 10000}
+webFront.onDisconnect(error => showOffline());
+webFront.onReconnect(() => resynchronize());
+webFront.onConnectionChange(connection => {}); // "connecting", "connected", "reconnecting", "closed"
+```
+
+- Waits double from `delay` up to `maxDelay`, each drawn between half of it and all of it. After `attempts` failures in a
+  row `connection` is `"closed"` for good. `webFront.reconnect = null` stops trying.
+- Only a connection that was linked is opened again: `ready` stays the promise of the first one and rejects as before when
+  that one fails. `bound` is renewed for each connection.
+- The calls and streams pending at the loss reject with `webfront.disconnected`, as do those made while disconnected.
+  Nothing is replayed: a call is not idempotent by default.
+- For C++ a reconnection is a new `UI`: `onUIStarted` runs again, and what belonged to the former one (functions it
+  was sent, documents, stores) is gone. `ui.pageId()` is the same for every connection of one page load, so an application
+  may keep state under it and attach it again. The page chooses it: it is no authentication. Without that, or after the
+  server restarted, the page gives its own state back, as `examples/life/react/` does with its last snapshot.
+- The DOM interpreter empties the islands and connects again by itself.
+- A page whose server closed it on purpose cannot tell that from a failure: it tries again, within `attempts`.

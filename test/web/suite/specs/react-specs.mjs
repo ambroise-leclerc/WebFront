@@ -230,6 +230,69 @@ describe('Optional wf React adapter', () => {
         } finally { frame.remove(); }
     });
 
+    it('gives the maintained example its state back after its connection was lost', async () => {
+        const frame = await exampleFrame();
+        try {
+            const doc = frame.contentDocument, page = frame.contentWindow;
+            await until(() => page.finishStart);
+            page.finishStart();
+            const canvas = doc.querySelector('canvas');
+            const status = () => doc.querySelector('[data-testid="react-status"]').textContent;
+            await until(() => canvas.getAttribute('aria-disabled') === 'false' && status().includes('5 living cells'));
+            await call(frame, 'life.react.toggle', 1023);
+            await until(() => status().includes('6 living cells'));
+            const former = doc.querySelector('[data-testid="cpp-panel"] button');
+            const first = page.finishStart;
+            page.webFront.socket.close();
+            // The test page holds this start of the new session back too.
+            await until(() => page.finishStart !== first);
+            page.finishStart();
+            // The C++ panel is rebuilt by the new session, which the restored simulation then drives.
+            await until(() => {
+                const button = doc.querySelector('[data-testid="cpp-panel"] button');
+                return button && button !== former && doc.querySelector('[data-testid="cpp-panel"] p')?.textContent.includes('6 living cells');
+            });
+            expect(status()).toContain('6 living cells');
+            expect(doc.querySelectorAll('[data-testid="cpp-panel"] button').length).toBe(1);
+            expect(doc.querySelector('[role="alert"]').textContent).toBe('');
+        } finally { frame.remove(); }
+    }, 15000);
+
+    it('empties an island revoked while the connection is lost, so that it can be lent again', async () => {
+        const frame = await page(), pageWindow = frame.contentWindow, dom = pageWindow.dom;
+        try {
+            const element = frame.contentDocument.getElementById('root');
+            const release = dom.island('panel', element);
+            await dom.connect();
+            await call(frame, 'reactPanel');
+            await until(() => element.textContent === 'C++ island');
+            pageWindow.webFront.reconnect = {delay: 2000, maxDelay: 2000};
+            pageWindow.webFront.socket.close();
+            await until(() => pageWindow.webFront.connection === 'reconnecting');
+            release();
+            expect(element.childNodes.length).toBe(0);
+            dom.island('panel', element)();
+        } finally {
+            pageWindow.webFront.reconnect = null;
+            frame.remove();
+        }
+    });
+
+    it('empties an island revoked after the connection was lost for good', async () => {
+        const frame = await page(), pageWindow = frame.contentWindow, dom = pageWindow.dom;
+        try {
+            const element = frame.contentDocument.getElementById('root');
+            const release = dom.island('panel', element);
+            await dom.connect();
+            await call(frame, 'reactPanel');
+            await until(() => element.textContent === 'C++ island');
+            pageWindow.webFront.socket.close();
+            await until(() => pageWindow.webFront.connection === 'closed');
+            release();
+            expect(element.childNodes.length).toBe(0);
+        } finally { frame.remove(); }
+    });
+
     it('reports a bounded startup failure when the maintained example cannot observe its island', async () => {
         const frame = await exampleFrame(true);
         try {

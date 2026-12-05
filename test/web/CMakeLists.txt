@@ -1,4 +1,4 @@
-add_executable(webtest JasmineTest.cpp)
+add_executable(webtest JasmineTest.cpp RestartableServer.cpp)
 target_compile_definitions(webtest PRIVATE WEBFRONT_TEST_MEDIA_FILE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/seek.webm")
 target_link_libraries(webtest PRIVATE WebFront_test_hardening WebFront WebFront_warnings WebFront_options)
 # The host of the host-loop example, on the CPU renderer and, where a toolkit was found, on the CUDA one.
@@ -312,6 +312,7 @@ if(_browser_tests_available)
         file(STRINGS "${_tls_fixture}/spki.txt" _tls_spki LIMIT_COUNT 1)
         webfront_add_test_program(webtest_tls JasmineTest.cpp WITH_WEBTEST
             DEFINITIONS WEBFRONT_TEST_TLS_FIXTURE="${_tls_fixture}" WEBFRONT_TEST_MEDIA_FILE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/media/seek.webm")
+        target_sources(webtest_tls PRIVATE RestartableServer.cpp)
         target_link_libraries(webtest_tls PRIVATE WebFront_boing)
     endif()
 else()

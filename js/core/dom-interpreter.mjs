@@ -376,6 +376,10 @@ export function installDomInterpreter(bridge = globalThis.webFront, extensions =
                 if (islands.get(name) !== token) return;
                 islands.delete(name);
                 const rootId = mounted.get(element);
+                // Revoked while the connection is lost, for now or for good: no later reconnection knows this island, so it
+                // is emptied now.
+                if (rootId !== undefined && (bridge.connection === 'reconnecting' || bridge.connection === 'closed'))
+                    element.replaceChildren();
                 mounted.delete(element);
                 if (connected) bridge.cppFunction('wfDom.revoked')(name).catch(error => {
                     console.error('WebFront DOM island revocation failed', error);
@@ -392,6 +396,23 @@ export function installDomInterpreter(bridge = globalThis.webFront, extensions =
             };
         },
     };
+    // A reconnection has a new C++ document, which knows nothing of this one: what the former mounted leaves the islands,
+    // and the page says it is ready again.
+    bridge.onReconnect?.(() => {
+        for (const {element} of islands.values()) if (mounted.has(element)) element.replaceChildren();
+        for (const group of listeners.values())
+            for (const entry of group.values()) entry.node.removeEventListener(entry.name, entry.listener);
+        listeners.clear();
+        nodes.clear();
+        names.length = 0;
+        nameBytes = 0;
+        mounted = new WeakMap();
+        pendingRevocations.clear();
+        connected = false;
+        connecting = null;
+        handshakeAcknowledged = false;
+        if (connectionRequested) api.connect().catch(error => console.error('WebFront DOM interpreter could not connect again', error));
+    });
     bridge.domBatchHandler = apply;
     return api;
 }

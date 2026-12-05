@@ -52,6 +52,7 @@ struct WebLinkEvent {
     std::string                text;
     std::span<const std::byte> data;
     msg::CallId                callId;
+    std::string                page{};  // linked: the identity the page announced, or empty
 };
 
 /// Decimal text of a link or call identifier for the diagnostic context, without allocating.
@@ -125,6 +126,8 @@ private:
 
 /// The only size of handshake proof that is kept: the 64 hexadecimal characters of a launch secret (ADR-020).
 inline constexpr std::size_t handshakeProofSize = 64;
+/// The hexadecimal characters of the identity a page announces after its proof, if any.
+inline constexpr std::size_t pageIdentifierSize = 32;
 
 template <typename Net, http::BuffersPolicyType Policy = http::DefaultBuffersPolicy>
 class WebLink {
@@ -361,12 +364,24 @@ private:
         const auto     jsEndian       = static_cast<msg::JSEndian>(command->getEndian());
         sameEndian                    = (nativeIsLittle && jsEndian == msg::JSEndian::little) || (nativeIsBig && jsEndian == msg::JSEndian::big);
 
-        // Anything after the two header bytes is the secret of an embedded view (ADR-020); the application judges it.
-        // Only a proof of the exact size of a launch secret is copied: anything else cannot match and is not worth an allocation.
+        // After the two header bytes: the secret of an embedded view (ADR-020), which the application judges, then the identity of
+        // the page (ADR-004), each optional. Only the exact sizes are copied: anything else is not worth an allocation.
         auto proof = data.size() > sizeof(msg::Handshake) ? data.subspan(sizeof(msg::Handshake)) : std::span<const std::byte>{};
+        auto page  = std::span<const std::byte>{};
+        if (proof.size() % handshakeProofSize == pageIdentifierSize) {
+            page  = proof.last(pageIdentifierSize);
+            proof = proof.first(proof.size() - pageIdentifierSize);
+        }
         if (proof.size() != handshakeProofSize)
             proof = {};
-        eventsHandler({WebLinkEvent::Code::linked, id, std::string(reinterpret_cast<const char*>(proof.data()), proof.size())});
+        WebLinkEvent linked{WebLinkEvent::Code::linked, id, std::string(reinterpret_cast<const char*>(proof.data()), proof.size())};
+        const auto   isHex = [](std::byte b) {
+            const auto c = static_cast<char>(b);
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        };
+        if (std::ranges::all_of(page, isHex))
+            linked.page.assign(reinterpret_cast<const char*>(page.data()), page.size());
+        eventsHandler(std::move(linked));
     }
 
     /// The browser no longer waits for a call: the application stops what still computes its answer.

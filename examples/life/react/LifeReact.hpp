@@ -83,6 +83,16 @@ template <typename App>
         session->generation = 0;
         session->publish();
     });
+    // A page that reconnected gives back the last snapshot it holds: its former session went with its connection, or with
+    // the server. A client chooses what it sends here, which only ever sets its own simulation.
+    app.cppFunction("life.react.restore", [sessions](BrowserUI ui, LifeGrid grid, std::uint32_t generation) {
+        const auto found = sessions->find(ui.id());
+        if (found == sessions->end())
+            throw std::runtime_error("Life React has not started");
+        found->second->grid       = grid;
+        found->second->generation = generation;
+        found->second->publish();
+    });
     return app.subscribeUIClosed([sessions](BrowserUI ui) {
         sessions->erase(ui.id());
     });

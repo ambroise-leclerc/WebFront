@@ -17,6 +17,7 @@ these entries stays in the GitHub releases and the Git history.
 - A type that converts to `std::string_view` without being a string is no longer written as text by `info()`, `fail()` and `checkEqual` (it appears as `{?}` without a `Printer`): specialize `webfront::bdd::isString` (or `Printer`) for it (#739, `docs/BDD.md`).
 
 ### Added
+- Opt-in reconnection of the bridge (`webFront.reconnect`), with its states and `onDisconnect`/`onReconnect`, and the identity of the page for C++ (`ui.pageId()`); the Life React example restores its simulation (#760, ADR-004, `docs/ASYNC_EXECUTION.md`).
 - Stream typed values from C++ to the page: a callback returns a `webfront::Stream<T>`, read with `for await` over `webFront.cppStream(name)(...)`, with back-pressure, errors and cancellation (#758, ADR-004, `docs/ASYNC_EXECUTION.md`).
 - Bound or abandon a bridge call: `cppFunction(name, {signal, timeout})` stops the C++ `ResultTask`, and `timeout(d)` or `WebFrontConfig::callTimeout` fails a typed C++ call with `webfront.timeout` (#759, ADR-004, `docs/ASYNC_EXECUTION.md`).
 - Pass every container of the standard library through the bridge, in both directions and nested: sequences, sets, maps, their unordered and flat forms, the adaptors, `std::optional`, `std::variant`, `std::expected` and `std::pair`; a container of numbers stays a typed array, and JavaScript sends a `Set` or a `Map` as it is (#757, ADR-003, `docs/BRIDGE_TYPES.md`).
