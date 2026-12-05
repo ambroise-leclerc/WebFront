@@ -990,11 +990,36 @@ it sees, where the space's functions come before the application's:
 const space = webFront as unknown as WebFrontBridge<SpacePageFunctions<"/room/">>;
 ```
 
-A described structure cannot take a name that the file declares itself (`CppFunctions`, `SpaceFunctions`,
+### JavaScript functions that C++ calls
+
+The registry cannot know what C++ will call. Declare it, once, at start-up; nothing is called:
+
+```cpp
+app.expectJsFunction<void(std::string)>("chart.draw");   // ui.jsFunction("chart.draw")(title)
+app.expectJsFunction<double(int)>("ask");                // ui.jsFunction<double>("ask")(3)
+```
+
+`wf bindings` then writes `interface JsFunctions`, nested at the dots of the names, and the page checks what it installs:
+
+```ts
+Object.assign(window, {
+    chart: {draw: (title: string) => { /* ... */ }},
+    ask: async (rank: number) => rank * 2,
+} satisfies JsFunctions);
+```
+
+`wf check` refuses a missing function, a parameter or a result of another type, a function the table does not name, and a
+stale file after the declarations changed. Only what goes through `satisfies JsFunctions` is checked: functions defined
+otherwise (a global `function`, a later assignment) are not verified, and neither is that C++ calls what it declared.
+A function declared `void` may return anything. Declarations belong to the application, not to a space, and are ignored in
+a distribution build.
+
+A described structure cannot take a name that the file declares itself (`CppFunctions`, `SpaceFunctions`, `JsFunctions`,
 `SpacePageFunctions`, or one starting with `WebFront`): `wf bindings` says so.
 
 Limits: parameters are named `a`, `b`...; the functions of [spaces](SPACES.md) are listed in `SpaceFunctions` only while
-their space exists, and the spaces of one family are merged; the JavaScript functions that C++ calls are not declared; the application answers only an admitted
+their space exists, and the spaces of one family are merged; the JavaScript functions that C++ calls are declared only
+where the application states them (`expectJsFunction`); the application answers only an admitted
 view (`isLocalClient()`), otherwise `wf check` says the file was not compared. The manifest key `"bindings"` needs
 environment 1.3.1: an older one refuses it.
 

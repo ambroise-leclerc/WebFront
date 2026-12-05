@@ -20,6 +20,14 @@ export async function use(): Promise<void> {
     const numbers: WebFrontInput<Int32Array>[] = [new Int32Array(1), webFront.list([1, 2]), [1, 2]];
     // @ts-expect-error a list of strings is not a list of numbers
     const texts: WebFrontInput<Int32Array> = webFront.list(['a']);
+    // The JavaScript functions that C++ expects (#774): what the page installs is checked with `satisfies`.
+    Object.assign(window, {wfExpected: {report: (text: string) => text.length}} satisfies JsFunctions);
+    // @ts-expect-error an expected function is missing
+    void ({wfExpected: {}} satisfies JsFunctions);
+    // @ts-expect-error C++ sends a string
+    void ({wfExpected: {report: (value: number) => value}} satisfies JsFunctions);
+    // @ts-expect-error C++ reads a number
+    void ({wfExpected: {report: (text: string) => text}} satisfies JsFunctions);
     void numbers;
     void texts;
     void names;

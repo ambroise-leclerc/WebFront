@@ -528,6 +528,47 @@ using FunctionRow = std::tuple<double, std::string, std::string, std::string, st
 /// A page of functions: (rows, next). `next` is the cursor of the following page, 0 at the end.
 using FunctionPage = std::tuple<std::vector<FunctionRow>, double>;
 
+namespace detail {
+/// The JavaScript functions expected of the page, nested at the dots of their names: a member is a function, a namespace,
+/// or both.
+struct JsNamespace {
+    std::string                        signature;
+    std::map<std::string, JsNamespace> members;
+
+    void insert(std::string_view name, const std::string& function) {
+        const auto dot   = name.find('.');
+        auto&      child = members[std::string(name.substr(0, dot))];
+        if (dot == std::string_view::npos)
+            child.signature = function;
+        else
+            child.insert(name.substr(dot + 1), function);
+    }
+
+    void write(std::string& text, const std::string& indent) const {
+        for (const auto& [name, member] : members) {
+            text += indent + detail::quoted(name) + ": ";
+            if (member.members.empty()) {
+                text += member.signature + ";\n";
+                continue;
+            }
+            if (!member.signature.empty())
+                text += "(" + member.signature + ") & ";
+            text += "{\n";
+            member.write(text, indent + "    ");
+            text += indent + "};\n";
+        }
+    }
+};
+}  // namespace detail
+
+/// The signature of a function expected of the page: the page receives the C++ arguments and answers the result, or a
+/// Promise of it; the answer to an untyped call is not read.
+[[nodiscard]] inline std::string typescriptExpectedSignature(const std::vector<std::string>& parameters, std::string_view result) {
+    const auto whole = typescriptWholeSignature(parameters, {});
+    const auto head  = whole.substr(0, whole.rfind(" => ") + 4);
+    return head + (result == "void" ? std::string{"unknown"} : "WebFrontResult<" + std::string(result) + ">");
+}
+
 /**
  * @brief The C++ functions of an application, as cppFunction registered them. A record lives as long as its handler: the
  * registry only lists those that still do. Thread-safe.
@@ -594,9 +635,26 @@ public:
     }
 
     /**
+     * Declares a JavaScript function that C++ expects of the page: its dotted name and its signature, `(a: number) =>
+     * WebFrontResult<string>`, as bindings() writes it in `interface JsFunctions`. Declaring again with the same signature
+     * does nothing; another signature, or a name the bridge cannot resolve (an empty component, `webfront.*`,
+     * `wfBind.*`) throws std::invalid_argument. A declaration lasts as long as the registry.
+     */
+    void expect(std::string_view name, std::string signature, std::vector<StructureDeclaration> carried = {}) {
+        if (name.empty() || name.starts_with('.') || name.ends_with('.') || name.find("..") != std::string_view::npos || name.starts_with("webfront.")
+            || name.starts_with("wfBind."))
+            throw std::invalid_argument("Not the name of a JavaScript function of the application: '" + std::string(name) + "'");
+        std::scoped_lock lock{table->mutex};
+        const auto [entry, added] = table->expected.try_emplace(std::string(name), Expected{signature, std::move(carried)});
+        if (!added && entry->second.signature != signature)
+            throw std::invalid_argument("The JavaScript function '" + std::string(name) + "' is already expected with another signature");
+    }
+
+    /**
      * The TypeScript declarations of the functions registered now, for the page's own project (`wf bindings`): the
      * structures they carry, `interface CppFunctions`, `interface SpaceFunctions` and the type of `webFront`. The text
      * depends only on what is registered: names are sorted, and nothing of the run (date, order, place) is written.
+     * The JavaScript functions declared with expect() follow in `interface JsFunctions`, nested at the dots of their names.
      * The functions of WebFront (`webfront.*`) are left out. Throws std::logic_error for two structures of one name.
      */
     [[nodiscard]] std::string bindings() const {
@@ -614,10 +672,21 @@ public:
                     }))
                     structures.push_back(structure);
         }
+        std::map<std::string, Expected, std::less<>> expected;
+        {
+            std::scoped_lock lock{table->mutex};
+            expected = table->expected;
+        }
+        for (const auto& [name, function] : expected)
+            for (const auto& structure : function.structures)
+                if (std::ranges::none_of(structures, [&](const auto& known) {
+                        return known.type == structure.type;
+                    }))
+                    structures.push_back(structure);
         detail::requireDistinctNames(structures);
         for (const auto& structure : structures)
             if (structure.name.starts_with("WebFront") || structure.name == "CppFunctions" || structure.name == "SpaceFunctions"
-                || structure.name == "SpacePageFunctions")
+                || structure.name == "SpacePageFunctions" || structure.name == "JsFunctions")
                 throw std::logic_error("A described structure cannot be named " + structure.name + ": wf bindings declares that name itself");
         std::ranges::sort(structures, {}, &StructureDeclaration::name);
 
@@ -643,6 +712,16 @@ public:
                 writeEntries(entries, "        ");
                 text += "    };\n";
             }
+            text += "}\n";
+        }
+        if (!expected.empty()) {
+            // The page resolves "chart.draw" as window.chart.draw: the table nests at the dots, so that
+            // `Object.assign(window, {...} satisfies JsFunctions)` checks what it installs.
+            detail::JsNamespace root;
+            for (const auto& [name, function] : expected)
+                root.insert(name, function.signature);
+            text += "\ninterface JsFunctions {\n";
+            root.write(text, "    ");
             text += "}\n";
         }
         // What webFront.list() returns is not an array: an argument that is a list takes it, a plain short array, a Set,
@@ -683,6 +762,9 @@ public:
         // A page of a space sees its functions before the application's: it states so by the type it gives webFront.
         if (!spaces.empty())
             text += "\ntype SpacePageFunctions<S extends keyof SpaceFunctions> = SpaceFunctions[S] & Omit<CppFunctions, keyof SpaceFunctions[S]>;\n";
+        // What a function of the page may answer: its value, or a Promise of it.
+        if (text.contains("=> WebFrontResult<"))
+            text += "\ntype WebFrontResult<T> = WebFrontInput<T> | Promise<WebFrontInput<T>>;\n";
         const bool streams = text.contains("=> AsyncIterable<");
         if (streams)
             text += "\ntype WebFrontStreams<F> = { [K in keyof F]: F[K] extends (...args: never[]) => AsyncIterable<unknown> ? K : never }[keyof F];\n"
@@ -829,11 +911,18 @@ private:
                + detail::encodedText(std::get<4>(shown).size()) + detail::encodedText(std::get<8>(shown).size());
     }
 
+    /// A JavaScript function declared with expect().
+    struct Expected {
+        std::string                       signature;
+        std::vector<StructureDeclaration> structures;
+    };
+
     /// Shared with the records, which remove their own entry and may outlive the registry.
     struct Table {
         std::mutex                                             mutex;
         std::map<std::uint64_t, std::weak_ptr<FunctionRecord>> entries;
         std::uint64_t                                          nextId = 1;
+        std::map<std::string, Expected, std::less<>>           expected;
     };
     std::shared_ptr<TimingGate> gate  = std::make_shared<TimingGate>();
     std::shared_ptr<Table>      table = std::make_shared<Table>();
