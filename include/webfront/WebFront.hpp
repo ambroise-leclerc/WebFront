@@ -1394,6 +1394,19 @@ public:
         return functionRegistry->list();
     }
 
+    /**
+     * Declares a JavaScript function this application expects of its page, with its C++ signature, such as
+     * `app.expectJsFunction<void(std::string)>("chart.draw")` for `ui.jsFunction("chart.draw")(text)`, or
+     * `<double(int)>` for `ui.jsFunction<double>`. Nothing is called: `wf bindings` writes it into `interface JsFunctions`,
+     * which the page checks with `satisfies`. Declaring again with the same signature does nothing; another signature or
+     * an invalid name throws std::invalid_argument. Does nothing in a distribution build. Thread-safe.
+     */
+    template <typename Signature>
+    void expectJsFunction(std::string_view functionName) {
+        if constexpr (inspect::introspection)
+            expectSignature(functionName, static_cast<Signature*>(nullptr));
+    }
+
     /// The counter of the calls C++ makes to the JavaScript function `functionName`, null while no inspector can read it
     /// (outside the developer environment, and in a distribution build). For the bridge's own call objects.
     [[nodiscard]] std::shared_ptr<inspect::JsCallCounter> jsCallCounter(std::string_view functionName) const {
@@ -1596,6 +1609,19 @@ private:
     void publishFunction(const std::shared_ptr<inspect::FunctionRecord>& record) {
         if (record)
             functionRegistry->publish(record);
+    }
+
+    template <typename R, typename... Args>
+    void expectSignature(std::string_view functionName, R (*)(Args...)) {
+        // The declarations of the page name bitsets apart from containers of bytes.
+        const inspect::BitsetNaming                naming;
+        std::vector<inspect::StructureDeclaration> structures;
+        (inspect::detail::declareStructures<Args>(structures), ...);
+        if constexpr (!std::is_void_v<R>)
+            inspect::detail::declareStructures<R>(structures);
+        functionRegistry->expect(functionName,
+                                 inspect::typescriptExpectedSignature({inspect::typescriptType<Args>()...}, inspect::typescriptType<R>()),
+                                 std::move(structures));
     }
 
     /// What the inspectors keep of a function about to be registered (ADR-027, section 7), owned by its handler and not

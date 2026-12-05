@@ -141,3 +141,53 @@ const Scenario registryBindings{
             require(text.find("type SpacePageFunctions<S extends keyof SpaceFunctions> =") != string::npos);
         });
     }};
+
+const Scenario expectedJsFunctions{"The JavaScript functions expected of the page are declared in JsFunctions", [] {
+                                       inspect::FunctionRegistry first, second;
+                                       const auto                expected = [](const vector<string>& parameters, string_view result) {
+                                           return inspect::typescriptExpectedSignature(parameters, result);
+                                       };
+                                       requireEqual(expected({"number", "string"}, "void"), string{"(a: number, b: string) => unknown"});
+                                       requireEqual(expected({}, "number"), string{"() => WebFrontResult<number>"});
+
+                                       std::vector<inspect::StructureDeclaration> point;
+                                       inspect::detail::declareStructures<Point>(point);
+                                       first.expect("chart.draw", expected({"Point"}, "void"), point);
+                                       first.expect("chart", expected({}, "boolean"));
+                                       first.expect("ask", expected({}, "string"));
+                                       second.expect("ask", expected({}, "string"));
+                                       second.expect("chart", expected({}, "boolean"));
+                                       second.expect("chart.draw", expected({"Point"}, "void"), point);
+
+                                       then("they nest at the dots, with their structures and result type", [&] {
+                                           const auto text = first.bindings();
+                                           require(text.contains("type Point = [x: number, y: number];\n"));
+                                           require(text.contains("interface JsFunctions {\n"
+                                                                 "    \"ask\": () => WebFrontResult<string>;\n"
+                                                                 "    \"chart\": (() => WebFrontResult<boolean>) & {\n"
+                                                                 "        \"draw\": (a: Point) => unknown;\n"
+                                                                 "    };\n"
+                                                                 "}\n"));
+                                           require(text.contains("type WebFrontResult<T> = WebFrontInput<T> | Promise<WebFrontInput<T>>;"));
+                                       });
+                                       then("the order of declaration does not change them", [&] {
+                                           requireEqual(second.bindings(), first.bindings());
+                                       });
+                                       then("without an expectation there is no table", [&] {
+                                           require(!inspect::FunctionRegistry{}.bindings().contains("JsFunctions"));
+                                       });
+                                       then("declaring again is accepted, another signature is not", [&] {
+                                           requireNothrow([&] {
+                                               first.expect("ask", expected({}, "string"));
+                                           });
+                                           requireThrows<std::invalid_argument>([&] {
+                                               first.expect("ask", expected({}, "number"));
+                                           });
+                                       });
+                                       then("a name the page cannot resolve is refused", [&] {
+                                           for (const auto* name : {"", ".a", "a.", "a..b", "webfront.x", "wfBind.exchange"})
+                                               requireThrows<std::invalid_argument>([&] {
+                                                   first.expect(name, expected({}, "void"));
+                                               });
+                                       });
+                                   }};

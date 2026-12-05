@@ -505,6 +505,8 @@ int run(const Options& options, Setup&& setup = {}) {
     app.cppFunction("wf.bootstrapFailed", [&outcome](std::string message) {
         outcome.bootstrapFailed(std::move(message));
     });
+    // A JavaScript function the bindings journey declares as expected of the page (#774); never called.
+    app.template expectJsFunction<double(std::string)>("wfExpected.report");
     app.cppFunction("wf.progress", [](std::string message) {
         std::cout << "wf spec: " << message << std::endl;
     });
