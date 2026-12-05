@@ -663,6 +663,11 @@ describe('WebFront browser integration', () => {
         await expectAsync(webFront.cppFunction('countingStream')(5, '')).toBeRejectedWithError(/cppStream/);
         await expectAsync(webFront.cppStream('integerInCpp')(1).next()).toBeRejectedWithError(/stream/);
         await expectAsync(webFront.cppFunction('integerInCpp')(4)).toBeResolvedTo(4);
+
+        // An empty stream is a stream, and a callback that returns nothing is not one.
+        await expectAsync(webFront.cppStream('countingStream')(0, '').next()).toBeResolvedTo({value: undefined, done: true});
+        await expectAsync(webFront.cppFunction('countingStream')(0, '')).toBeRejectedWithError(/cppStream/);
+        await expectAsync(webFront.cppStream('releaseHeldEcho')().next()).toBeRejectedWithError(/stream/);
     });
 
     it('applies abort and return to what a finished stream still holds', async () => {

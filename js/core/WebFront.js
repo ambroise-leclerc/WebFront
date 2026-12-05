@@ -535,6 +535,10 @@
                     throw bridgeError(BridgeCode.malformed, `${pending.name} answers with a stream: read it with cppStream`);
                 const payloadSize = message.getUint32(8, this.littleEndian);
                 requireBytes(message, headerBytes, payloadSize, "stream item payload");
+                if (message.getUint8(1) === 0 && payloadSize === 0) {
+                    pending.opened = true;  // the answer is a stream, empty or not
+                    return;
+                }
                 if (message.getUint8(1) !== 1)
                     throw bridgeError(BridgeCode.malformed, "A stream item carries one value");
                 pending.item(this.singleValue(new DataView(message.buffer, message.byteOffset + headerBytes, payloadSize), payloadSize, "Stream"));
@@ -794,7 +798,7 @@
                 };
                 const sent = (id, call) => { callId = id; pending = call; };
                 this.callCppFunction(name, args, {signal, timeout: 0, item, sent}).then(
-                    value => finish(value === undefined ? {} : {error: bridgeError(BridgeCode.malformed, `${name} did not answer with a stream`)}),
+                    value => finish(value === undefined && (!pending || pending.opened) ? {} : {error: bridgeError(BridgeCode.malformed, `${name} did not answer with a stream`)}),
                     error => {
                         if (signal?.aborted)
                             drop();  // a stream given up: what was not read is dropped

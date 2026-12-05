@@ -506,6 +506,16 @@ websocket::Frame<Net> encodeStreamItem(msg::CallId callId, const Value& value) {
     return frame;
 }
 
+/// A stream item of no value: it opens the stream that answers `callId`.
+template <typename Net, http::BuffersPolicyType Policy>
+websocket::Frame<Net> encodeStreamOpening(msg::CallId callId) {
+    msg::StreamItem<Policy> item;
+    item.setCallId(callId);
+    websocket::Frame<Net> frame{std::span(reinterpret_cast<const std::byte*>(item.header().data()), item.header().size())};
+    frame.freeze();
+    return frame;
+}
+
 /// A self-contained return message carrying `value`, or the failure of its encoding.
 template <typename Net, http::BuffersPolicyType Policy, typename Value>
 websocket::Frame<Net> makeValueFrame(msg::CallId callId, const Value& value) {
@@ -2297,39 +2307,41 @@ private:
     /// The producer of a stream, whose return ends it as the answer of the call.
     template <typename T>
     ResultTask<void> runStream(Stream<T> stream, std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId) {
-        // True while a published value may be held back for the network: it would leave after whatever is queued next.
-        const auto         published = std::make_shared<bool>(false);
-        const auto         window    = stream.window;
+        // The opening mark, an item of no value: it tells an empty stream from a callback that returns nothing.
+        if (const auto link = to.lock(); link && callId != 0)
+            link->sendFrame(detail::encodeStreamOpening<Net, Policy>(callId));
+        const auto         window = stream.window;
         std::exception_ptr failure;
         try {
-            co_await stream.produce(StreamWriter<T>{[this, to, callId, window, published](T value) {
-                                                        return writeItem<T>(to, callId, std::move(value), window, published);
+            co_await stream.produce(StreamWriter<T>{[this, to, callId, window](T value) {
+                                                        return writeItem<T>(to, callId, std::move(value), window);
                                                     },
-                                                    [this, to, callId, published](T value) {
-                                                        *published = true;
+                                                    [this, to, callId](T value) {
                                                         return publishItem<T>(to, callId, std::move(value));
                                                     }});
         } catch (...) {
             failure = std::current_exception();
         }
-        if (*published)
-            co_await detail::WritesAtMost<WebLink<Net, Policy>>{to, 0};  // before the end or the failure of the call
+        // A published value still held back leaves before the end or the failure of the call.
+        if (const auto link = to.lock())
+            link->releaseLatest(streamKey(callId));
         if (failure)
             std::rethrow_exception(failure);
     }
 
+    [[nodiscard]] static std::string streamKey(msg::CallId callId) {
+        return "webfront.stream." + std::to_string(callId);
+    }
+
     template <typename T>
-    ResultTask<void> writeItem(std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId, T value, std::size_t window, std::shared_ptr<bool> published) {
-        if (*published) {
-            co_await detail::WritesAtMost<WebLink<Net, Policy>>{to, 0};  // a held value goes before this one
-            *published = false;
-        }
+    ResultTask<void> writeItem(std::weak_ptr<WebLink<Net, Policy>> to, msg::CallId callId, T value, std::size_t window) {
         const auto token = co_await networking::ex::read_env(networking::ex::get_stop_token);
         if (token.stop_requested())
             co_await networking::ex::just_stopped();
-        if (const auto link = to.lock(); link && callId != 0)
+        if (const auto link = to.lock(); link && callId != 0) {
+            link->releaseLatest(streamKey(callId));  // a published value held back goes before this one
             link->sendFrame(detail::encodeStreamItem<Net, Policy>(callId, value));
-        else
+        } else
             co_await networking::ex::just_stopped();  // nobody reads the stream any more
         co_await detail::WritesAtMost<WebLink<Net, Policy>>{to, window};
     }
@@ -2340,9 +2352,7 @@ private:
         if (token.stop_requested())
             co_await networking::ex::just_stopped();
         if (const auto link = to.lock(); link && callId != 0)
-            link->sendLatest(std::make_shared<const websocket::Frame<Net>>(detail::encodeStreamItem<Net, Policy>(callId, value)),
-                             "webfront.stream." + std::to_string(callId),
-                             1);
+            link->sendLatest(std::make_shared<const websocket::Frame<Net>>(detail::encodeStreamItem<Net, Policy>(callId, value)), streamKey(callId), 1);
         else
             co_await networking::ex::just_stopped();
     }

@@ -460,6 +460,15 @@ public:
         }
         spawn(writeFrames(this->shared_from_this()));
     }
+    /// Queues now the frame writeLatest() holds back for `key`, if any, beyond its limit: what is written next follows it.
+    void releaseLatest(std::string_view key) {
+        std::lock_guard lock(writeMutex);
+        const auto      group = latestGroups.find(key);
+        if (group == latestGroups.end() || !group->second.held)
+            return;
+        ++group->second.queued;
+        writeQueue.push_back({std::move(group->second.held), group});  // frames of the key are queued: the writer runs
+    }
     /// Queue a droppable frame (a diagnostic) only while fewer than maxPending frames await the
     /// network, which may stop reading; false when refused. Other writes are never refused.
     [[nodiscard]] bool tryWrite(std::span<const std::byte> data, std::span<const std::byte> data2, std::size_t maxPending) {

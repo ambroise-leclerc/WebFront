@@ -54,8 +54,9 @@ charge utile (à partir de l'octet 8), les deux entiers dans le boutisme annonc�
 est cet en-tête seul, sans valeur ni charge utile, envoyé par le navigateur pour l'appel qu'il abandonne ; un identifiant
 nul, inconnu ou déjà répondu est ignoré, comme un message d'une autre taille.
 La commande `streamItem` (7) a la forme d'un retour portant exactement une valeur : un élément du flux qui répond à
-l'appel de cet identifiant. Un retour sans valeur termine le flux, un retour d'exception le fait échouer. Aucun message
-d'ouverture n'existe : la page lit un flux avec `cppStream`, et l'abandonne avec `cancelCall`.
+l'appel de cet identifiant. Un `streamItem` sans valeur ni charge utile ouvre le flux, avant son premier élément : il
+distingue un flux vide d'un callback qui ne rend rien. Un retour sans valeur termine le flux, un retour d'exception le
+fait échouer. La page lit un flux avec `cppStream`, et l'abandonne avec `cancelCall`.
 
 Les 16 bits d'origine s'épuisaient : un appel annulé réservait le sien jusqu'à une réponse qui pouvait ne jamais venir.
 Le recyclage après un abandon acquitté par l'autre côté a été écarté : il ajoute un message et un état de chaque côté,

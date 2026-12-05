@@ -264,6 +264,9 @@ public:
     void sendLatest(std::shared_ptr<const websocket::Frame<Net>> frame, std::string_view key, std::size_t maxPending) {
         ws->writeLatest(std::move(frame), key, maxPending);
     }
+    void releaseLatest(std::string_view key) {
+        ws->releaseLatest(key);
+    }
 
     /// `counter`, when the inspectors count the calls of that function, is told a call whose future fails (ADR-027, section 7).
     template <typename Result>

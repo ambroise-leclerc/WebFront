@@ -542,7 +542,7 @@ const Scenario streamBackPressure{"A stream suspends its producer while the conn
                                       browser.call("numbers", 6);
                                       when("the page reads nothing", [&] {
                                           then("the producer waits, with a bounded number of values written", [&] {
-                                              require(written == 3);
+                                              require(written == 2);  // the opening mark fills one place of the window
                                           });
                                           andWhen("the page reads on", [&] {
                                               for (int turns = 0; turns < 1000 && Socket::completeDeferredWrites() != 0; ++turns) { }
@@ -555,7 +555,7 @@ const Scenario streamBackPressure{"A stream suspends its producer while the conn
                                               Socket::fail(std::make_error_code(std::errc::connection_reset));
                                               for (int turns = 0; turns < 1000 && Socket::completeDeferredWrites() != 0; ++turns) { }
                                               then("the producer is stopped without writing more", [&] {
-                                                  require(written == 3);
+                                                  require(written == 2);  // the opening mark fills one place of the window
                                                   require(alive.expired());
                                               });
                                           });
@@ -586,3 +586,32 @@ const Scenario streamOrder{"Published values leave before the values written aft
                                });
                                Socket::deferWrites(false);
                            }};
+
+const Scenario streamEndsAmongOtherTraffic{"A stream that published ends while another one keeps the connection busy", {"deferred"}, [] {
+                                               DeferredBrowser browser;
+                                               browser.app.cppFunction("endless", [] {
+                                                   return Stream<std::string>{[](StreamWriter<std::string> out) -> ResultTask<void> {
+                                                       for (;;)
+                                                           co_await out.write("busy-traffic");
+                                                   }};
+                                               });
+                                               browser.app.cppFunction("brief", [] {
+                                                   return Stream<std::string>{[](StreamWriter<std::string> out) -> ResultTask<void> {
+                                                       co_await out.publish("brief-one");
+                                                       co_await out.publish("brief-two");
+                                                       throw BridgeError("stream:brief", "done");
+                                                   }};
+                                               });
+                                               browser.connect();
+                                               Socket::deferWrites();
+                                               browser.call("endless", 4);
+                                               browser.call("brief", 5);
+                                               for (int turns = 0; turns < 100 && !Socket::wrote("stream:brief"); ++turns)
+                                                   static_cast<void>(Socket::completeDeferredWrites());
+                                               then("its last value and its failure leave although the queue never empties", [&] {
+                                                   require(Socket::wrote("stream:brief"));
+                                                   require(Socket::writtenAt("brief-two") < Socket::writtenAt("stream:brief"));
+                                               });
+                                               Socket::fail(std::make_error_code(std::errc::connection_reset));
+                                               Socket::deferWrites(false);
+                                           }};
