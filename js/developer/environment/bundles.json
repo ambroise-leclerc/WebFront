@@ -61,5 +61,5 @@
   "js/developer/webfront.project.json": "a40e935b904f23e289b3f0a8e27c0dcc3b4529de4c2eba317a3b0544ab259e10",
   "js/core/bootstrap/bootstrap.bundle.mjs": "18a0567efa928fddbaa3f8d16a4d1e8440f21709ff2e3058d10ba406b2e9b66d",
   "js/developer/environment/packages.bundle.mjs": "d85d30299dbb0f868bc5cf0441545f9a60e5c35be5b35397100cdb383352647a",
-  "include/webfront/system/DeveloperReleaseData.hpp": "6feda133ad3663bcb825825b8dad08523288314f9560939419861587167a6a61"
+  "include/webfront/system/DeveloperReleaseData.hpp": "527927cc77e8874dd12553faa76149405e772e97197b611b3b89e9f1136a2c5b"
 }
