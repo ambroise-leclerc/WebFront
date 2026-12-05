@@ -675,6 +675,8 @@ struct WebFrontConfig {
     /// The delay after which a typed call to JavaScript (`jsFunction<R>`, `jsFunctionSender<R>`) that the browser has
     /// not answered fails with `webfront.timeout`; zero, the default, waits until the answer or the disconnection.
     std::chrono::milliseconds callTimeout{0};
+    /// The bounds of persistent HTTP connections: idle timeout, requests per connection and idle connections.
+    http::KeepAliveOptions keepAlive{};
     /// PEM identity for the optional HTTPS provider (webfront/tls/WebFront.hpp).
     std::shared_ptr<tls::Credentials> tlsCredentials{};
 };
@@ -860,6 +862,7 @@ private:
           ptyPagesAllowed(config.allowPtyPages),
           defaultCallTimeout(checkedCallDelay(config.callTimeout)),
           idsCounter(0) {
+        httpServer.setKeepAlive(config.keepAlive);  // `config` still holds it: the members only moved other fields
         // Links are created on the server thread, outside the lock: identifiers are only assigned here.
         httpServer.onUpgrade([this](typename Net::Socket&& socket, const http::UpgradeSpace& resolved) {
             WebLinkId         id{};

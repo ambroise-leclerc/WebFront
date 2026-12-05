@@ -120,8 +120,9 @@ try {
         assert(httpResponses[0].status === 200 && httpResponses[1].status === 501,
             'Concurrent HTTP responses must retain their own status lines');
         for (const response of httpResponses) {
-            assert(response.headers.get('Connection')?.toLowerCase() === 'close',
-                'HTTP responses must announce closure while the bridge WebSocket stays connected');
+            // A success keeps its connection (#765, nothing to announce in HTTP/1.1); an error closes it.
+            assert((response.headers.get('Connection')?.toLowerCase() === 'close') === (response.status >= 400),
+                'Only failed HTTP responses must announce closure while the bridge WebSocket stays connected');
             await response.arrayBuffer();
         }
     }

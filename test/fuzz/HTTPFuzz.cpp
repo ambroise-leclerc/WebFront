@@ -26,6 +26,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
             (void)request.isUpgradeRequest("websocket");
             (void)request.acceptsEncoding("gzip");
             (void)request.acceptsEncoding("identity");
+            (void)webfront::http::allowsPersistence(request);
+            (void)webfront::http::allowsPersistence(request, true);
         }
     } catch (const webfront::http::BadRequestException&) {
         // Invalid HTTP is an expected parser result.
